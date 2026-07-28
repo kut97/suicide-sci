@@ -35,9 +35,6 @@ library(viridis)
 library(fixest)
 
 
-
-
-
 read_us_mortality_data <- function(file_path) {
   positions <- list(
     resident.status         = c(20, 20),
@@ -345,7 +342,6 @@ geoid_issues_yearly <- purrr::imap_dfr(mort_list, function(df, y) {
 }) %>% arrange(year, desc(n))
 
 # ===== Outputs =====
-# Target order
 levels_out <- c("0-4 years","5-9 years","10-14 years","15-19 years","20-24 years",
                 "25-29 years","30-34 years","35-39 years","40-44 years","45-49 years",
                 "50-54 years","55-59 years","60-64 years","65-69 years","70-74 years",
@@ -384,10 +380,8 @@ map_pop_label_to_18 <- function(lbl) {
 }
 
 collapse_population_to_18 <- function(pop_df) {
-  # drop unnamed index column if present
   pop_df <- pop_df %>% select(-any_of("...1"))
   
-  # stage with raw labels preserved
   tmp <- pop_df %>%
     transmute(
       year       = suppressWarnings(as.integer(.data$year)),
@@ -398,13 +392,11 @@ collapse_population_to_18 <- function(pop_df) {
     ) %>%
     filter(!is.na(year), !is.na(GEOID))
   
-  # diagnostics BEFORE aggregation
   unmapped <- tmp %>%
     filter(is.na(age_group) | is.na(age_raw) | age_raw == "") %>%
     count(age_raw, name = "n_rows") %>%
     arrange(desc(n_rows))
   
-  # aggregate mapped rows to 18 groups
   pop18 <- tmp %>%
     filter(!is.na(age_group)) %>%
     group_by(year, GEOID, age_group) %>%
@@ -416,7 +408,6 @@ collapse_population_to_18 <- function(pop_df) {
 }
 
 
-# Read your file (adjust path if needed)
 pop_raw <- read_csv("C:/Users/kusha/Downloads/age_group_population.csv",
                     col_types = cols(
                       GEOID = col_guess(),
@@ -428,361 +419,18 @@ pop_raw <- read_csv("C:/Users/kusha/Downloads/age_group_population.csv",
 
 res   <- collapse_population_to_18(pop_raw)
 pop18 <- res$pop18
-unmapped_labels <- res$unmapped  # should be empty; if not, share it and we’ll extend the mapper
+unmapped_labels <- res$unmapped
 
-
-# Expand deaths to a complete panel with structural zeros
 panel18 <- pop18 %>%
   select(year, GEOID, age_group) %>%
   left_join(suicide_by_age18, by = c("year","GEOID","age_group")) %>%
   mutate(deaths = tidyr::replace_na(deaths, 0L))
-
 
 panel18 <- pop18 %>%
   dplyr::select(year, GEOID, age_group) %>%
   dplyr::left_join(suicide_by_age18, by = c("year","GEOID","age_group")) %>%
   dplyr::mutate(deaths = tidyr::replace_na(deaths, 0L)) %>%
   dplyr::mutate(age_group = factor(age_group, levels = levels(suicide_by_age18$age_group), ordered = TRUE))
-
-# Now 'panel18' has all age groups for every county–year, with 0 where no deaths occurred.
-
-# ================== Collapse to target age groups ==================
-levels_out <- c("0-4 years","5-9 years","10-14 years","15-19 years","20-24 years",
-                "25-29 years","30-34 years","35-39 years","40-44 years","45-49 years",
-                "50-54 years","55-59 years","60-64 years","65-69 years","70-74 years",
-                "75-79 years","80-84 years","85+ years")
-
-normalize_label <- function(x) {
-  x %>% str_replace_all("[\u2013\u2014]", "-") %>% str_squish()
-}
-
-collapse_age27_to_target <- function(lbl) {
-  z <- normalize_label(lbl)
-  case_when(
-    z %in% c("Under 1 month","1-11 months","1 year","2 years","3 years","4 years") ~ "0-4 years",
-    z == "5-9 years"   ~ "5-9 years",
-    z == "10-14 years" ~ "10-14 years",
-    z == "15-19 years" ~ "15-19 years",
-    z == "20-24 years" ~ "20-24 years",
-    z == "25-29 years" ~ "25-29 years",
-    z == "30-34 years" ~ "30-34 years",
-    z == "35-39 years" ~ "35-39 years",
-    z == "40-44 years" ~ "40-44 years",
-    z == "45-49 years" ~ "45-49 years",
-    z == "50-54 years" ~ "50-54 years",
-    z == "55-59 years" ~ "55-59 years",
-    str_detect(z, "^60-64\\b") ~ "60-64 years",  # trims stray spaces
-    z == "65-69 years" ~ "65-69 years",
-    z == "70-74 years" ~ "70-74 years",
-    z == "75-79 years" ~ "75-79 years",
-    z == "80-84 years" ~ "80-84 years",
-    z %in% c("85-89 years","90-94 years","95-99 years","100+ years") ~ "85+ years",
-    z == "Age not stated" | z == "" ~ NA_character_,
-    TRUE ~ NA_character_
-  )
-}
-
-# Collapsed deaths by year × GEOID × target age group
-suicide_by_age18 <- suicide_by_age27 %>%
-  mutate(age_group = collapse_age27_to_target(as.character(age_label)),
-         is_unknown = is.na(age_group)) %>%
-  group_by(year, GEOID, age_group, is_unknown) %>%
-  summarise(deaths = sum(deaths, na.rm = TRUE), .groups = "drop") %>%
-  filter(!is_unknown) %>%
-  mutate(age_group = factor(age_group, levels = levels_out, ordered = TRUE)) %>%
-  arrange(year, GEOID, age_group)
-
-# ================== Diagnostics ==================
-# (1) Unknown age excluded after collapse
-suicide_age_unknown <- suicide_by_age27 %>%
-  mutate(age_group = collapse_age27_to_target(as.character(age_label))) %>%
-  filter(is.na(age_group)) %>%
-  group_by(year, GEOID) %>%
-  summarise(deaths_unknown_age = sum(deaths), .groups = "drop")
-
-# (2) GEOID issues (how many records were dropped before grouping)
-geoid_issues_yearly <- purrr::imap_dfr(mort_list, function(df, y) {
-  core <- df %>%
-    filter(ucod.icd.10 %in% suicide_codes) %>%
-    transmute(st_abbr = as.character(state.residence),
-              cnty_raw = as.character(county.residence))
-  geo <- build_geoid(core$st_abbr, core$cnty_raw)
-  geo %>%
-    filter(!is.na(geoid_issue)) %>%
-    count(geoid_issue, name = "n") %>%
-    mutate(year = as.integer(y))
-}) %>% arrange(year, desc(n))
-
-# ===== Outputs =====
-# Target order
-levels_out <- c("0-4 years","5-9 years","10-14 years","15-19 years","20-24 years",
-                "25-29 years","30-34 years","35-39 years","40-44 years","45-49 years",
-                "50-54 years","55-59 years","60-64 years","65-69 years","70-74 years",
-                "75-79 years","80-84 years","85+ years")
-
-normalize_age_label <- function(x) {
-  x %>%
-    str_replace_all("[\u2013\u2014]", "-") %>%      # en/em dash -> hyphen
-    str_replace_all("\\s*years?$", " years") %>%    # "year"/"years" -> " years"
-    str_squish()
-}
-
-map_pop_label_to_18 <- function(lbl) {
-  z <- normalize_age_label(lbl)
-  case_when(
-    z %in% c("0-4 years","0-4")     ~ "0-4 years",
-    z %in% c("5-9 years","5-9")     ~ "5-9 years",
-    z %in% c("10-14 years","10-14") ~ "10-14 years",
-    z %in% c("15-19 years","15-19") ~ "15-19 years",
-    z %in% c("20-24 years","20-24") ~ "20-24 years",
-    z %in% c("25-29 years","25-29") ~ "25-29 years",
-    z %in% c("30-34 years","30-34") ~ "30-34 years",
-    z %in% c("35-39 years","35-39") ~ "35-39 years",
-    z %in% c("40-44 years","40-44") ~ "40-44 years",
-    z %in% c("45-49 years","45-49") ~ "45-49 years",
-    z %in% c("50-54 years","50-54") ~ "50-54 years",
-    z %in% c("55-59 years","55-59") ~ "55-59 years",
-    str_detect(z, "^60-64")         ~ "60-64 years",   # trims stray spaces
-    z == "65-69 years"              ~ "65-69 years",
-    z == "70-74 years"              ~ "70-74 years",
-    z == "75-79 years"              ~ "75-79 years",
-    z == "80-84 years"              ~ "80-84 years",
-    z %in% c("85+ years","85+")     ~ "85+ years",
-    TRUE                            ~ NA_character_
-  )
-}
-
-collapse_population_to_18 <- function(pop_df) {
-  # drop unnamed index column if present
-  pop_df <- pop_df %>% select(-any_of("...1"))
-  
-  # stage with raw labels preserved
-  tmp <- pop_df %>%
-    transmute(
-      year       = suppressWarnings(as.integer(.data$year)),
-      GEOID      = str_pad(as.character(.data$GEOID), width = 5, pad = "0"),
-      age_raw    = as.character(.data$Age.Group.Code),
-      age_group  = map_pop_label_to_18(age_raw),
-      Population = suppressWarnings(as.numeric(.data$Population))
-    ) %>%
-    filter(!is.na(year), !is.na(GEOID))
-  
-  # diagnostics BEFORE aggregation
-  unmapped <- tmp %>%
-    filter(is.na(age_group) | is.na(age_raw) | age_raw == "") %>%
-    count(age_raw, name = "n_rows") %>%
-    arrange(desc(n_rows))
-  
-  # aggregate mapped rows to 18 groups
-  pop18 <- tmp %>%
-    filter(!is.na(age_group)) %>%
-    group_by(year, GEOID, age_group) %>%
-    summarise(Population = sum(Population, na.rm = TRUE), .groups = "drop") %>%
-    mutate(age_group = factor(age_group, levels = levels_out, ordered = TRUE)) %>%
-    arrange(year, GEOID, age_group)
-  
-  list(pop18 = pop18, unmapped = unmapped)
-}
-
-
-# Read your file (adjust path if needed)
-pop_raw <- read_csv("C:/Users/kusha/Downloads/age_group_population.csv",
-                    col_types = cols(
-                      GEOID = col_guess(),
-                      Age.Group.Code = col_character(),
-                      year = col_integer(),
-                      Population = col_double(),
-                      .default = col_guess()
-                    ))
-
-res   <- collapse_population_to_18(pop_raw)
-pop18 <- res$pop18
-unmapped_labels <- res$unmapped  # should be empty; if not, share it and we’ll extend the mapper
-
-
-# Expand deaths to a complete panel with structural zeros
-panel18 <- pop18 %>%
-  select(year, GEOID, age_group) %>%
-  left_join(suicide_by_age18, by = c("year","GEOID","age_group")) %>%
-  mutate(deaths = tidyr::replace_na(deaths, 0L))
-
-
-panel18 <- pop18 %>%
-  dplyr::select(year, GEOID, age_group) %>%
-  dplyr::left_join(suicide_by_age18, by = c("year","GEOID","age_group")) %>%
-  dplyr::mutate(deaths = tidyr::replace_na(deaths, 0L)) %>%
-  dplyr::mutate(age_group = factor(age_group, levels = levels(suicide_by_age18$age_group), ordered = TRUE))
-
-# Now 'panel18' has all age groups for every county–year, with 0 where no deaths occurred.
-
-# ================== Collapse to target age groups ==================
-levels_out <- c("0-4 years","5-9 years","10-14 years","15-19 years","20-24 years",
-                "25-29 years","30-34 years","35-39 years","40-44 years","45-49 years",
-                "50-54 years","55-59 years","60-64 years","65-69 years","70-74 years",
-                "75-79 years","80-84 years","85+ years")
-
-normalize_label <- function(x) {
-  x %>% str_replace_all("[\u2013\u2014]", "-") %>% str_squish()
-}
-
-collapse_age27_to_target <- function(lbl) {
-  z <- normalize_label(lbl)
-  case_when(
-    z %in% c("Under 1 month","1-11 months","1 year","2 years","3 years","4 years") ~ "0-4 years",
-    z == "5-9 years"   ~ "5-9 years",
-    z == "10-14 years" ~ "10-14 years",
-    z == "15-19 years" ~ "15-19 years",
-    z == "20-24 years" ~ "20-24 years",
-    z == "25-29 years" ~ "25-29 years",
-    z == "30-34 years" ~ "30-34 years",
-    z == "35-39 years" ~ "35-39 years",
-    z == "40-44 years" ~ "40-44 years",
-    z == "45-49 years" ~ "45-49 years",
-    z == "50-54 years" ~ "50-54 years",
-    z == "55-59 years" ~ "55-59 years",
-    str_detect(z, "^60-64\\b") ~ "60-64 years",  # trims stray spaces
-    z == "65-69 years" ~ "65-69 years",
-    z == "70-74 years" ~ "70-74 years",
-    z == "75-79 years" ~ "75-79 years",
-    z == "80-84 years" ~ "80-84 years",
-    z %in% c("85-89 years","90-94 years","95-99 years","100+ years") ~ "85+ years",
-    z == "Age not stated" | z == "" ~ NA_character_,
-    TRUE ~ NA_character_
-  )
-}
-
-# Collapsed deaths by year × GEOID × target age group
-suicide_by_age18 <- suicide_by_age27 %>%
-  mutate(age_group = collapse_age27_to_target(as.character(age_label)),
-         is_unknown = is.na(age_group)) %>%
-  group_by(year, GEOID, age_group, is_unknown) %>%
-  summarise(deaths = sum(deaths, na.rm = TRUE), .groups = "drop") %>%
-  filter(!is_unknown) %>%
-  mutate(age_group = factor(age_group, levels = levels_out, ordered = TRUE)) %>%
-  arrange(year, GEOID, age_group)
-
-# ================== Diagnostics ==================
-# (1) Unknown age excluded after collapse
-suicide_age_unknown <- suicide_by_age27 %>%
-  mutate(age_group = collapse_age27_to_target(as.character(age_label))) %>%
-  filter(is.na(age_group)) %>%
-  group_by(year, GEOID) %>%
-  summarise(deaths_unknown_age = sum(deaths), .groups = "drop")
-
-# (2) GEOID issues (how many records were dropped before grouping)
-geoid_issues_yearly <- purrr::imap_dfr(mort_list, function(df, y) {
-  core <- df %>%
-    filter(ucod.icd.10 %in% suicide_codes) %>%
-    transmute(st_abbr = as.character(state.residence),
-              cnty_raw = as.character(county.residence))
-  geo <- build_geoid(core$st_abbr, core$cnty_raw)
-  geo %>%
-    filter(!is.na(geoid_issue)) %>%
-    count(geoid_issue, name = "n") %>%
-    mutate(year = as.integer(y))
-}) %>% arrange(year, desc(n))
-
-# ===== Outputs =====
-# Target order
-levels_out <- c("0-4 years","5-9 years","10-14 years","15-19 years","20-24 years",
-                "25-29 years","30-34 years","35-39 years","40-44 years","45-49 years",
-                "50-54 years","55-59 years","60-64 years","65-69 years","70-74 years",
-                "75-79 years","80-84 years","85+ years")
-
-normalize_age_label <- function(x) {
-  x %>%
-    str_replace_all("[\u2013\u2014]", "-") %>%      # en/em dash -> hyphen
-    str_replace_all("\\s*years?$", " years") %>%    # "year"/"years" -> " years"
-    str_squish()
-}
-
-map_pop_label_to_18 <- function(lbl) {
-  z <- normalize_age_label(lbl)
-  case_when(
-    z %in% c("0-4 years","0-4")     ~ "0-4 years",
-    z %in% c("5-9 years","5-9")     ~ "5-9 years",
-    z %in% c("10-14 years","10-14") ~ "10-14 years",
-    z %in% c("15-19 years","15-19") ~ "15-19 years",
-    z %in% c("20-24 years","20-24") ~ "20-24 years",
-    z %in% c("25-29 years","25-29") ~ "25-29 years",
-    z %in% c("30-34 years","30-34") ~ "30-34 years",
-    z %in% c("35-39 years","35-39") ~ "35-39 years",
-    z %in% c("40-44 years","40-44") ~ "40-44 years",
-    z %in% c("45-49 years","45-49") ~ "45-49 years",
-    z %in% c("50-54 years","50-54") ~ "50-54 years",
-    z %in% c("55-59 years","55-59") ~ "55-59 years",
-    str_detect(z, "^60-64")         ~ "60-64 years",   # trims stray spaces
-    z == "65-69 years"              ~ "65-69 years",
-    z == "70-74 years"              ~ "70-74 years",
-    z == "75-79 years"              ~ "75-79 years",
-    z == "80-84 years"              ~ "80-84 years",
-    z %in% c("85+ years","85+")     ~ "85+ years",
-    TRUE                            ~ NA_character_
-  )
-}
-
-collapse_population_to_18 <- function(pop_df) {
-  # drop unnamed index column if present
-  pop_df <- pop_df %>% select(-any_of("...1"))
-  
-  # stage with raw labels preserved
-  tmp <- pop_df %>%
-    transmute(
-      year       = suppressWarnings(as.integer(.data$year)),
-      GEOID      = str_pad(as.character(.data$GEOID), width = 5, pad = "0"),
-      age_raw    = as.character(.data$Age.Group.Code),
-      age_group  = map_pop_label_to_18(age_raw),
-      Population = suppressWarnings(as.numeric(.data$Population))
-    ) %>%
-    filter(!is.na(year), !is.na(GEOID))
-  
-  # diagnostics BEFORE aggregation
-  unmapped <- tmp %>%
-    filter(is.na(age_group) | is.na(age_raw) | age_raw == "") %>%
-    count(age_raw, name = "n_rows") %>%
-    arrange(desc(n_rows))
-  
-  # aggregate mapped rows to 18 groups
-  pop18 <- tmp %>%
-    filter(!is.na(age_group)) %>%
-    group_by(year, GEOID, age_group) %>%
-    summarise(Population = sum(Population, na.rm = TRUE), .groups = "drop") %>%
-    mutate(age_group = factor(age_group, levels = levels_out, ordered = TRUE)) %>%
-    arrange(year, GEOID, age_group)
-  
-  list(pop18 = pop18, unmapped = unmapped)
-}
-
-
-# Read your file (adjust path if needed)
-pop_raw <- read_csv("C:/Users/kusha/Downloads/age_group_population.csv",
-                    col_types = cols(
-                      GEOID = col_guess(),
-                      Age.Group.Code = col_character(),
-                      year = col_integer(),
-                      Population = col_double(),
-                      .default = col_guess()
-                    ))
-
-res   <- collapse_population_to_18(pop_raw)
-pop18 <- res$pop18
-unmapped_labels <- res$unmapped  # should be empty; if not, share it and we’ll extend the mapper
-
-
-# Expand deaths to a complete panel with structural zeros
-panel18 <- pop18 %>%
-  select(year, GEOID, age_group) %>%
-  left_join(suicide_by_age18, by = c("year","GEOID","age_group")) %>%
-  mutate(deaths = tidyr::replace_na(deaths, 0L))
-
-
-panel18 <- pop18 %>%
-  dplyr::select(year, GEOID, age_group) %>%
-  dplyr::left_join(suicide_by_age18, by = c("year","GEOID","age_group")) %>%
-  dplyr::mutate(deaths = tidyr::replace_na(deaths, 0L)) %>%
-  dplyr::mutate(age_group = factor(age_group, levels = levels(suicide_by_age18$age_group), ordered = TRUE))
-
-# Now 'panel18' has all age groups for every county–year, with 0 where no deaths occurred.
 
 # 0) Rebuild panel18 so it includes Population (overwrite previous panel18)
 panel18 <- pop18 %>%
@@ -805,8 +453,6 @@ std_wts18 <- pop18 %>%
   arrange(age_group)
 
 # 3) Direct age-adjusted rate per 100k (Wald CI)
-#    AAR = 1e5 * sum_i w_i * (d_i / p_i)
-#    Var(AAR) = 1e10 * sum_i w_i^2 * d_i / p_i^2
 rates_aar <- panel18 %>%
   left_join(std_wts18, by = "age_group") %>%
   group_by(year, GEOID) %>%
@@ -816,8 +462,8 @@ rates_aar <- panel18 %>%
     se_aar   = sqrt(var_aar),
     lcl_95   = aar_100k - 1.96 * se_aar,
     ucl_95   = aar_100k + 1.96 * se_aar,
-    deaths   = sum(deaths, na.rm = TRUE),                     # total deaths (all ages)
-    pop_tot  = sum(Population, na.rm = TRUE),                 # total population (all ages)
+    deaths   = sum(deaths, na.rm = TRUE),
+    pop_tot  = sum(Population, na.rm = TRUE),
     crude_100k = if_else(pop_tot > 0, 1e5 * deaths / pop_tot, NA_real_),
     .groups = "drop"
   ) %>%
@@ -828,9 +474,7 @@ age_specific <- panel18 %>%
   select(year, GEOID, age_group, deaths, Population, asr_100k)
 
 # 5) Quick diagnostics
-# a) No missing Population?
 stopifnot(!any(is.na(panel18$Population)))
-# b) Any counties with all-zero population across age groups? (should be none)
 panel18 %>%
   group_by(year, GEOID) %>%
   summarise(pop_tot = sum(Population, na.rm = TRUE), .groups = "drop") %>%
@@ -838,8 +482,6 @@ panel18 %>%
 if (n_zero_pop > 0) warning(sprintf("%d county-years have zero total population.", n_zero_pop))
 
 # 6) (Optional) save
-
-# Minimal table (AAR only)
 aar_min <- rates_aar %>%
   dplyr::transmute(
     GEOID,
@@ -847,14 +489,13 @@ aar_min <- rates_aar %>%
     age_adjusted_rate_per_100k = aar_100k
   )
 
-# Standard reporting table (AAR + CI + totals)
 aar_full <- rates_aar %>%
   dplyr::transmute(
     GEOID,
     year,
-    population_total = pop_tot,            # optional context
-    deaths_total     = deaths,             # optional context
-    crude_rate_per_100k = crude_100k,      # optional context
+    population_total = pop_tot,
+    deaths_total     = deaths,
+    crude_rate_per_100k = crude_100k,
     age_adjusted_rate_per_100k = aar_100k,
     lcl_95,
     ucl_95
@@ -929,7 +570,6 @@ complete_aar_panel_ref <- map_dfr(years, function(y) {
       by = c("GEOID","year")
     ) %>%
     mutate(
-      # fill state fields for rows missing AAR
       state_fips = if_else(is.na(state_fips), substr(GEOID, 1, 2), state_fips),
       state_abbr = if_else(is.na(state_abbr),
                            unname(abbr_from_fips[state_fips]), state_abbr),
@@ -996,12 +636,14 @@ missing_summary <- aar_clean %>%
 my_data_with_spatial_g <- aar_clean
 
 # ============================================================================
-#  R3.3 ADDITIONAL CONFOUNDERS  (added to the existing pipeline)
-#  COVID-19, drug overdose (substance-use proxy; residence-based via build_geoid,
-#  EXCLUDES X60-X64), County Health Rankings mental-health measures + EXCESSIVE
-#  DRINKING (alcohol proxy, CHR v049), and RAND state firearm policies.
-#  Continuous measures are z-scored; firearm flags stay 0/1.
-#  Denominator for per-100k = population_total (the rates' own denominator).
+#  R3.3 ADDITIONAL CONFOUNDERS -- UPDATED
+#  Changes from the previous version:
+#   (a) COVID-19: fixed to true ANNUAL deaths (was cumulative-to-date)
+#   (c) CHR: simplified to poor_mental_health_days ONLY -- mental_health_
+#       providers, frequent_mental_distress, excessive_drinking removed,
+#       matching the crude-mortality script
+#   (NEW) Alcohol-related deaths per 100k, computed directly from NVSS,
+#       residence-based via build_geoid() to match this script's convention
 # ============================================================================
 zstd_narm <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
 
@@ -1014,18 +656,30 @@ pop_lookup <- my_data_with_spatial_g %>%
 scaffold_conf <- expand.grid(GEOID = unique(pop_lookup$GEOID), year = 2010:2022,
                              stringsAsFactors = FALSE) %>% as_tibble()
 
-## (a) COVID-19 deaths per 100k (NYT; 0 in 2010-2019) ------------------------
+## (a) COVID-19 deaths per 100k -- FIXED to true annual counts ---------------
+## NYT's own documentation confirms `deaths` is a cumulative running total,
+## not a period count. This differences consecutive year-end cumulative
+## values, per county, to get the true annual count. pmax(...,0) guards
+## against NYT's documented rare downward revisions.
 covid_summary <- readr::read_csv(
   "https://raw.githubusercontent.com/nytimes/covid-19-data/master/us-counties.csv",
   show_col_types = FALSE) %>%
   filter(!is.na(fips)) %>%
   mutate(GEOID = sprintf("%05d", as.integer(fips)), year = lubridate::year(date)) %>%
-  group_by(GEOID, year) %>% summarise(covid_deaths_cum = max(deaths, na.rm = TRUE), .groups = "drop")
+  group_by(GEOID, year) %>%
+  summarise(covid_deaths_cum_year_end = max(deaths, na.rm = TRUE), .groups = "drop") %>%
+  arrange(GEOID, year) %>%
+  group_by(GEOID) %>%
+  mutate(covid_deaths_annual = covid_deaths_cum_year_end - lag(covid_deaths_cum_year_end, default = 0),
+         covid_deaths_annual = pmax(covid_deaths_annual, 0)) %>%
+  ungroup() %>%
+  select(GEOID, year, covid_deaths_annual)
+
 covid_full <- scaffold_conf %>%
   left_join(covid_summary, by = c("GEOID","year")) %>%
-  mutate(covid_deaths_cum = replace_na(covid_deaths_cum, 0)) %>%
+  mutate(covid_deaths_annual = replace_na(covid_deaths_annual, 0)) %>%
   left_join(pop_lookup, by = c("GEOID","year")) %>%
-  mutate(covid_deaths_per_100k = if_else(!is.na(pop) & pop > 0, covid_deaths_cum / pop * 1e5, 0)) %>%
+  mutate(covid_deaths_per_100k = if_else(!is.na(pop) & pop > 0, covid_deaths_annual / pop * 1e5, 0)) %>%
   select(GEOID, year, covid_deaths_per_100k)
 
 ## (b) Drug-overdose deaths per 100k -- RESIDENCE-based, EXCLUDES X60-X64 -----
@@ -1046,12 +700,12 @@ overdose_full <- scaffold_conf %>%
   mutate(overdose_deaths_per_100k = if_else(!is.na(pop) & pop > 0, overdose_deaths / pop * 1e5, 0)) %>%
   select(GEOID, year, overdose_deaths_per_100k)
 
-## (c) County Health Rankings: mental-health measures + EXCESSIVE DRINKING ---
+## (c) County Health Rankings -- poor_mental_health_days ONLY ----------------
+## mental_health_providers, frequent_mental_distress, and excessive_drinking
+## removed to match the crude-mortality script. poor_mental_health_days is
+## the most complete of the four and is retained.
 dir.create(CHR_DIR, showWarnings = FALSE, recursive = TRUE)
-mh_patterns <- c(poor_mental_health_days  = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy",
-                 mental_health_providers  = "^v062_rawvalue$|mental.*health.*provider",
-                 frequent_mental_distress = "^v145_rawvalue$|frequent.*mental.*distress",
-                 excessive_drinking       = "^v049_rawvalue$|excessive.*drink")
+mh_patterns <- c(poor_mental_health_days  = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy")
 .b1 <- "https://www.countyhealthrankings.org/sites/default/files/"
 .b2 <- "https://www.countyhealthrankings.org/sites/default/files/media/document/"
 chr_urls <- c("2010"=paste0(.b1,"analytic_data2010.csv"),"2011"=paste0(.b1,"analytic_data2011.csv"),
@@ -1084,6 +738,57 @@ read_chr_year <- function(f) {
 }
 chr_panel <- map_dfr(list.files(CHR_DIR, pattern = "analytic_data\\d{4}\\.csv$", full.names = TRUE),
                      read_chr_year) %>% distinct(GEOID, year, .keep_all = TRUE)
+
+## (NEW) Alcohol-related deaths per 100k -- RESIDENCE-based ------------------
+## NCHS standard "alcohol-induced deaths" definition. X65 (intentional
+## self-poisoning by alcohol) is DELIBERATELY EXCLUDED: it falls inside
+## suicide_codes (X60:X84), and including it would double-count deaths
+## already captured in the outcome variable -- the same reason overdose_codes
+## starts at X40, not X60. str_detect() with prefix matching is used because
+## several NCHS codes are only valid at the 4-character subcode level (e.g.
+## E24.4, not all of E24), while others (F10, K70) are valid as whole
+## 3-character chapters.
+alcohol_prefixes <- c(
+  "E244",   # Alcohol-induced pseudo-Cushing's syndrome
+  "F10",    # Mental/behavioural disorders due to alcohol use (whole chapter)
+  "G312",   # Degeneration of nervous system due to alcohol
+  "G621",   # Alcoholic polyneuropathy
+  "G721",   # Alcoholic myopathy
+  "I426",   # Alcoholic cardiomyopathy
+  "K292",   # Alcoholic gastritis
+  "K70",    # Alcoholic liver disease (whole chapter)
+  "K852",   # Alcohol-induced acute pancreatitis
+  "K860",   # Alcohol-induced chronic pancreatitis
+  "R780",   # Finding of alcohol in blood
+  "X45",    # Accidental poisoning by alcohol
+  "Y15"     # Poisoning by alcohol, undetermined intent
+  # X65 (intentional self-poisoning by alcohol) intentionally omitted --
+  # overlaps with suicide_codes (X60:X84).
+)
+alcohol_pattern <- paste0("^(", paste(alcohol_prefixes, collapse = "|"), ")")
+
+alcohol_summary <- bind_rows(lapply(mort_list, function(mort_df) {
+  core <- mort_df %>% filter(stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>%
+    transmute(year     = suppressWarnings(as.integer(data.year)),
+              st_abbr  = as.character(state.residence),
+              cnty_raw = as.character(county.residence))
+  geo <- build_geoid(core$st_abbr, core$cnty_raw)
+  bind_cols(core, geo) %>% filter(is.na(geoid_issue)) %>%
+    group_by(year, GEOID) %>% summarise(alcohol_deaths = n(), .groups = "drop")
+}))
+alcohol_full <- scaffold_conf %>%
+  left_join(alcohol_summary, by = c("GEOID","year")) %>%
+  mutate(alcohol_deaths = replace_na(alcohol_deaths, 0L)) %>%
+  left_join(pop_lookup, by = c("GEOID","year")) %>%
+  mutate(alcohol_deaths_per_100k = if_else(!is.na(pop) & pop > 0, alcohol_deaths / pop * 1e5, 0)) %>%
+  select(GEOID, year, alcohol_deaths_per_100k)
+
+# Verify before trusting this: confirm no overlap with the suicide outcome.
+# This should return 0 rows.
+# bind_rows(lapply(mort_list, function(df) df %>% select(ucod.icd.10))) %>%
+#   filter(ucod.icd.10 %in% suicide_codes,
+#         stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>%
+#   nrow()
 
 ## (d) RAND firearm policies (state x year; binary in-force flags) -----------
 if (file.exists(RAND_XLSX)) {
@@ -1121,14 +826,16 @@ my_data_with_spatial_g <- my_data_with_spatial_g %>%
   mutate(GEOID = sprintf("%05d", as.integer(GEOID)), year = as.integer(year)) %>%
   left_join(covid_full,     by = c("GEOID","year")) %>%
   left_join(overdose_full,  by = c("GEOID","year")) %>%
+  left_join(alcohol_full,   by = c("GEOID","year")) %>%
   left_join(chr_panel,      by = c("GEOID","year")) %>%
   left_join(firearm_policy, by = c("state","year")) %>%
   mutate(covid_deaths_per_100k    = replace_na(covid_deaths_per_100k, 0),
          overdose_deaths_per_100k = replace_na(overdose_deaths_per_100k, 0),
+         alcohol_deaths_per_100k  = replace_na(alcohol_deaths_per_100k, 0),
          across(any_of(c("fa_waiting_period","fa_cap","fa_min_age","fa_min_age_21")), ~ replace_na(.x, 0L)))
 my_data_with_spatial_g <- my_data_with_spatial_g %>% arrange(GEOID, year) %>% group_by(GEOID) %>%
   fill(any_of(names(mh_patterns)), .direction = "downup") %>% ungroup()
-.new_cont <- c("covid_deaths_per_100k","overdose_deaths_per_100k", names(mh_patterns))
+.new_cont <- c("covid_deaths_per_100k","overdose_deaths_per_100k","alcohol_deaths_per_100k", names(mh_patterns))
 my_data_with_spatial_g[.new_cont] <- lapply(my_data_with_spatial_g[.new_cont], zstd_narm)
 my_data_with_spatial_g <- my_data_with_spatial_g %>%
   mutate(across(any_of(names(mh_patterns)), ~ replace_na(.x, 0)))
@@ -1147,40 +854,30 @@ policy_data <- data.frame(
 t_1 <- left_join(my_data_with_spatial_g, policy_data, by = "state") %>%
   mutate(start_year = replace_na(start_year, 0))
 
-# 2) Create key DID indicators
 t_1 <- t_1 %>%
   mutate(
     ever_treated = if_else(start_year > 0, 1, 0),
     post         = if_else(year >= start_year & start_year > 0, 1, 0)
   )
-# Create a 0/1 policy variable called D_it
-# This indicates that county i, in year t, is treated if (ever_treated==1 & post==1).
 t_1 <- t_1 %>%
   mutate(D_it = as.numeric(ever_treated * post))
 
 ### ERPO exposure ###
-# ==========================================================
-#  ERPO social-exposure   (robust version)
-# ==========================================================
-
 pad5 <- function(x) sprintf("%05d", as.integer(x))
 
-# ---------- 1.  load raw files ------------------------------------------
 sci  <- fread("C:/Users/kusha/Desktop/opioid-sci/Data for Paper/SCI/county_county.tsv")
 meta <- fread("C:/Users/kusha/Downloads/county_data.csv",
               select = c("GEOID", "state")) |> unique()
 
-# ---------- 2.  ensure FIPS columns exist -------------------------------
 if (!all(c("i_fips","j_fips") %in% names(sci))) {
   setnames(sci,
-           old = names(sci)[1:2],          # assume first two columns = FIPS
+           old = names(sci)[1:2],
            new = c("i_fips","j_fips"))
 }
 sci[,  `:=`(i_fips = pad5(i_fips),
             j_fips = pad5(j_fips))]
 meta[, GEOID := pad5(GEOID)]
 
-# ---------- 3.  identify / rename SCI column ----------------------------
 if (!"SCI" %in% names(sci)) {
   num_cols <- names(Filter(is.numeric, sci))
   num_cols <- setdiff(num_cols, c("i_fips","j_fips"))
@@ -1189,8 +886,6 @@ if (!"SCI" %in% names(sci)) {
   setnames(sci, num_cols, "SCI")
 }
 
-# ---------- 4.  origin / destination states -----------------------------
-# (rename if present, add via joins if absent)
 if ("i.state" %in% names(sci)) setnames(sci, "i.state", "i_state")
 if ("state"   %in% names(sci)) setnames(sci, "state",   "j_state")
 
@@ -1203,15 +898,13 @@ if (!"j_state" %in% names(sci)) {
   setnames(sci, "state", "j_state")
 }
 
-# ---------- 5.  weight normalisation & collapse -------------------------
 sci[, totalSCI := sum(SCI), by = i_fips]
 sci[, w_ij     := SCI / totalSCI]
 
 w_i_state <- sci[i_state != j_state,
-                 .(w_is = sum(w_ij)),          # ?? weights to state j
+                 .(w_is = sum(w_ij)),
                  by = .(i_fips, j_state)]
 
-# ---------- 6.  ERPO adoption calendar ---------------------------------
 policy_data <- data.table(
   state      = c("CT","IN","CA","WA","OR","FL","VT","MD","RI","DE",
                  "MA","NJ","IL","NY","DC","CO","NV","HI","NM","VA"),
@@ -1227,98 +920,72 @@ state_year <- CJ(state = unique(meta$state), year = years_panel)[
                                   year >= start_year)][
                                     , start_year := NULL]
 
-# ---------- 7.  county-year exposure ------------------------------------
 expo <- w_i_state[state_year,
-                  on = .(j_state = state),    # match destination state
+                  on = .(j_state = state),
                   allow.cartesian = TRUE][
                     ERPO_active == 1L,
                     .(ERPO_exposure = sum(w_is)),
                     by = .(i_fips, year)]
 
-# ---------- 8.  merge into analysis panel -------------------------------
 my_data_with_spatial_g <- my_data_with_spatial_g %>%
   mutate(GEOID = pad5(GEOID)) %>%
   left_join(expo, by = c("GEOID" = "i_fips", "year")) %>%
   mutate(ERPO_exposure = replace_na(ERPO_exposure, 0))
 
-# ------------------------------------------------------------------------
-# my_data_with_spatial_g now contains a fully-computed ERPO_exposure
-# ------------------------------------------------------------------------
-
-
-# Extract unique counties for the distance matrix
 unique_counties <- my_data_with_spatial_g %>%
   dplyr::distinct(GEOID, Longitude, Latitude) %>%
   dplyr::arrange(GEOID)
 
-# Compute geodesic distance in kilometers
 distance_km <- geodist::geodist(unique_counties[, c("Longitude","Latitude")],
                                 measure = "geodesic") / 1000
 
-# Initialize a matrix of the same size
 gravity_matrix <- InvDistMat(distance_km)
 
-# Optionally assign row/column names
 rownames(gravity_matrix) <- unique_counties$GEOID
 colnames(gravity_matrix) <- unique_counties$GEOID
 
-# 4) Normalize each row to create A_{i,j}
 diag(gravity_matrix) <- 0
 row_sums <- rowSums(gravity_matrix)
 gravity_matrix <- sweep(gravity_matrix, 1, row_sums, FUN = "/")
 
-
-
-## --- 1.  gravity-matrix  long table ---------------------------------
 gravity_dt <- as.data.table(as.table(gravity_matrix))
 setnames(gravity_dt, c("i_fips","j_fips","w_ij"))
 
 gravity_dt[, `:=`( i_fips = pad5(as.character(i_fips)),
                    j_fips = pad5(as.character(j_fips)) )]
 
-## --- 2.  destination-state membership ---------------------------------
-gravity_dt <- gravity_dt[meta, on = .(j_fips = GEOID), nomatch = 0]     # add j_state
+gravity_dt <- gravity_dt[meta, on = .(j_fips = GEOID), nomatch = 0]
 setnames(gravity_dt, "state", "j_state")
 
-gravity_dt <- gravity_dt[meta, on = .(i_fips = GEOID), nomatch = 0]     # add i_state
+gravity_dt <- gravity_dt[meta, on = .(i_fips = GEOID), nomatch = 0]
 setnames(gravity_dt, "state", "i_state")
 
-## --- 3.  attach yearly ERPO status  (exclude same state) --------------
 expo_dist <- gravity_dt[state_year,
                         on = .(j_state = state), allow.cartesian = TRUE][
-                          i_state != j_state &                       # << NEW
-                            ERPO_active == 1L,                         # keep active years
-                          .(InvDist_exposure = sum(w_ij)),           # Σ normalized 1/d_ij
+                          i_state != j_state &
+                            ERPO_active == 1L,
+                          .(InvDist_exposure = sum(w_ij)),
                           by = .(i_fips, year)]
-## --- 4.  merge into analysis panel ------------------------------------
 my_data_with_spatial_g <- my_data_with_spatial_g %>%
   mutate(GEOID = pad5(GEOID)) %>%
   left_join(expo_dist, by = c("GEOID" = "i_fips", "year")) %>%
   mutate(InvDist_exposure = replace_na(InvDist_exposure, 0))
 
-
-# -----------------------------------------------------------------------
-# my_data_with_spatial_g now contains InvDist_exposure (inverse-distance
-# based ERPO exposure) alongside ERPO_exposure from SCI weights.
-# -----------------------------------------------------------------------
-
 ## --- Add ERPO treatment indicator D_it ---------------------------------
 my_data_with_spatial_g <- my_data_with_spatial_g %>% 
-  left_join(policy_data, by = "state") %>%                 # attach adoption year
+  left_join(policy_data, by = "state") %>%
   mutate(
-    start_year   = replace_na(start_year, 0L),             # 0 ??? never adopts
-    ever_treated = as.integer(start_year > 0L),            # county's state adopts at any time
-    post         = as.integer(year >= start_year &         # observation occurs after adoption
+    start_year   = replace_na(start_year, 0L),
+    ever_treated = as.integer(start_year > 0L),
+    post         = as.integer(year >= start_year &
                                 start_year > 0L),
-    D_it         = ever_treated * post                     # DiD indicator
+    D_it         = ever_treated * post
   )
-
 
 ### all three did models ###
 my_data_with_spatial_g$state_year <- interaction(my_data_with_spatial_g$state, my_data_with_spatial_g$year, drop = TRUE)
 
 ## experimenting with network exposure ####
-
 covariates <- c("ERPO_exposure","InvDist_exposure",
                 "population_density","ACS_PCT_AGE_U18", "ACS_PCT_AGE_18_44", "ACS_PCT_AGE_45_64", "ACS_PCT_AGE_ABOVE65",
                 "prop_black", "prop_asian", "prop_other", "prop_hispanic",
@@ -1331,27 +998,21 @@ normalised <- function(x)
   (x - mean(x)) / sd(x)
 }
 
-# Apply Min-Max scaling after Z-score standardization
 my_data_with_spatial_g[covariates] <- as.data.frame(lapply(my_data_with_spatial_g[covariates], normalised))
 
 # Political Affiliation Integration for Suicide Analysis (2010-2022)
 
-# Function to process the 2008-2016 election data
 process_election_data_0816 <- function(file_path) {
   
-  # Check if file exists
   if (!file.exists(file_path)) {
     cat("Warning: File not found:", file_path, "\n")
     return(tibble())
   }
   
-  # Read the 2008-2016 data
   election_0816 <- read_csv(file_path, show_col_types = FALSE)
   
-  # Process each election year
   political_results <- tibble()
   
-  # 2008 Election
   election_2008 <- election_0816 %>%
     select(fips_code, dem_2008, gop_2008) %>%
     filter(!is.na(fips_code), !is.na(dem_2008), !is.na(gop_2008)) %>%
@@ -1362,7 +1023,6 @@ process_election_data_0816 <- function(file_path) {
     ) %>%
     select(GEOID, political_affiliation, election_year)
   
-  # 2012 Election
   election_2012 <- election_0816 %>%
     select(fips_code, dem_2012, gop_2012) %>%
     filter(!is.na(fips_code), !is.na(dem_2012), !is.na(gop_2012)) %>%
@@ -1373,7 +1033,6 @@ process_election_data_0816 <- function(file_path) {
     ) %>%
     select(GEOID, political_affiliation, election_year)
   
-  # 2016 Election
   election_2016 <- election_0816 %>%
     select(fips_code, dem_2016, gop_2016) %>%
     filter(!is.na(fips_code), !is.na(dem_2016), !is.na(gop_2016)) %>%
@@ -1384,25 +1043,20 @@ process_election_data_0816 <- function(file_path) {
     ) %>%
     select(GEOID, political_affiliation, election_year)
   
-  # Combine all years
   political_results <- bind_rows(election_2008, election_2012, election_2016)
   
   return(political_results)
 }
 
-# Function to process the 2020 election data
 process_election_data_2020 <- function(file_path) {
   
-  # Check if file exists
   if (!file.exists(file_path)) {
     cat("Warning: File not found:", file_path, "\n")
     return(tibble())
   }
   
-  # Read the 2020 data
   election_2020 <- read_csv(file_path, show_col_types = FALSE)
   
-  # Process 2020 election
   election_2020 <- election_2020 %>%
     filter(!is.na(county_fips), !is.na(votes_dem), !is.na(votes_gop)) %>%
     mutate(
@@ -1415,28 +1069,23 @@ process_election_data_2020 <- function(file_path) {
   return(election_2020)
 }
 
-# Process both election datasets
 cat("Processing 2008-2016 election data...\n")
 political_0816 <- process_election_data_0816("C:/Users/kusha/Downloads/US_County_Level_Presidential_Results_08-16.csv")
 
 cat("Processing 2020 election data...\n") 
 political_2020 <- process_election_data_2020("C:/Users/kusha/Downloads/US_County_Level_Presidential_Results_2020.csv")
 
-# Combine all election results
 all_political_results <- bind_rows(political_0816, political_2020)
 
-# Check if we have any political data
 if (nrow(all_political_results) == 0) {
   cat("ERROR: No political data loaded. Check file paths:\n")
   cat("- C:/Users/kusha/Downloads/US_County_Level_Presidential_Results_08-16.csv\n")
   cat("- C:/Users/kusha/Downloads/US_County_Level_Presidential_Results_2020.csv\n")
   cat("Skipping political affiliation analysis...\n")
 } else {
-  # Handle Shannon County rename (FIPS 46113 -> 46102)
   all_political_results <- all_political_results %>%
     mutate(GEOID = ifelse(GEOID == "46113", "46102", GEOID))
   
-  # Display summary of available election data
   cat("\nElection data summary:\n")
   all_political_results %>%
     group_by(election_year) %>%
@@ -1447,10 +1096,8 @@ if (nrow(all_political_results) == 0) {
     ) %>%
     print()
   
-  # Create the assignment logic for analysis years (2010-2022)
   assign_political_affiliation <- function() {
     
-    # Create the mapping based on your logic
     year_assignments <- tibble(
       analysis_year = 2010:2022,
       election_year = case_when(
@@ -1468,7 +1115,6 @@ if (nrow(all_political_results) == 0) {
     cat("Year assignment logic:\n")
     print(year_assignments)
     
-    # Create the political affiliation dataset for all analysis years
     political_panel <- year_assignments %>%
       left_join(all_political_results, by = "election_year") %>%
       select(GEOID, analysis_year, political_affiliation) %>%
@@ -1478,10 +1124,8 @@ if (nrow(all_political_results) == 0) {
     return(political_panel)
   }
   
-  # Create the political affiliation panel
   political_panel <- assign_political_affiliation()
   
-  # Merge with your main dataset and identify missing counties
   if (exists("my_data_with_spatial_g")) {
     
     analysis_counties <- unique(my_data_with_spatial_g$GEOID)
@@ -1495,12 +1139,10 @@ if (nrow(all_political_results) == 0) {
     cat("Matched counties:", length(matched_counties), "\n")
     cat("Missing from political data:", length(missing_counties), "\n")
     
-    # Show missing counties
     if (length(missing_counties) > 0) {
       cat("\nMissing counties (GEOID):\n")
       print(missing_counties)
       
-      # Get details about missing counties from your main dataset
       missing_county_details <- my_data_with_spatial_g %>%
         filter(GEOID %in% missing_counties) %>%
         select(GEOID, state, county_fips, state_fips) %>%
@@ -1511,7 +1153,6 @@ if (nrow(all_political_results) == 0) {
       print(missing_county_details)
     }
     
-    # Merge with your main dataset
     cat("\nMerging political affiliation into main dataset...\n")
     
     my_data_with_spatial_g <- my_data_with_spatial_g %>%
@@ -1520,11 +1161,9 @@ if (nrow(all_political_results) == 0) {
         by = c("GEOID", "year")
       )
     
-    # Check if political_affiliation column was created successfully
     if (!"political_affiliation" %in% names(my_data_with_spatial_g)) {
       cat("ERROR: political_affiliation column not created properly.\n")
     } else {
-      # Count successful merges and identify missing observations
       total_observations <- nrow(my_data_with_spatial_g)
       successful_merges <- my_data_with_spatial_g %>%
         filter(!is.na(political_affiliation)) %>%
@@ -1538,7 +1177,6 @@ if (nrow(all_political_results) == 0) {
       cat("Successful merges:", successful_merges, "out of", total_observations, "observations\n")
       cat("Missing observations:", missing_observations, "\n")
       
-      # Detailed analysis of missing observations
       if (missing_observations > 0) {
         cat("\nDetailed analysis of missing observations:\n")
         
@@ -1556,7 +1194,6 @@ if (nrow(all_political_results) == 0) {
         cat("Counties with missing political affiliation data:\n")
         print(missing_obs_details)
         
-        # Summary by state
         cat("\nMissing observations by state:\n")
         missing_by_state <- my_data_with_spatial_g %>%
           filter(is.na(political_affiliation)) %>%
@@ -1571,22 +1208,18 @@ if (nrow(all_political_results) == 0) {
         print(missing_by_state)
       }
       
-      # Add political_affiliation to covariates if it exists
       if (exists("covariates")) {
         covariates_updated <- c(covariates, "political_affiliation")
         assign("covariates", covariates_updated, envir = .GlobalEnv)
         cat("\nUpdated covariates list includes: political_affiliation\n")
       }
       
-      # Apply Alaska county imputation based on actual election data analysis
       if (missing_observations > 0) {
         cat("\nApplying Alaska county imputation...\n")
         
-        # Alaska imputation based on actual election data from countypres_20002024.csv
         alaska_imputation <- tribble(
           ~GEOID, ~year, ~political_affiliation, ~source,
           
-          # DISTRICT 13 (02013) - Consistently Republican based on actual election data
           "02013", 2010, 1, "actual_election",  "02013", 2011, 1, "actual_election",
           "02013", 2012, 1, "actual_election",  "02013", 2013, 1, "actual_election",
           "02013", 2014, 1, "actual_election",  "02013", 2015, 1, "actual_election",
@@ -1595,7 +1228,6 @@ if (nrow(all_political_results) == 0) {
           "02013", 2020, 1, "actual_election",  "02013", 2021, 1, "actual_election",
           "02013", 2022, 1, "actual_election",
           
-          # DISTRICT 16 (02016) - Rep 2008, Dem 2012-2020 based on actual election data
           "02016", 2010, 1, "actual_election",  "02016", 2011, 1, "actual_election",
           "02016", 2012, 0, "actual_election",  "02016", 2013, 0, "actual_election",
           "02016", 2014, 0, "actual_election",  "02016", 2015, 0, "actual_election",
@@ -1604,7 +1236,6 @@ if (nrow(all_political_results) == 0) {
           "02016", 2020, 0, "actual_election",  "02016", 2021, 0, "actual_election",
           "02016", 2022, 0, "actual_election",
           
-          # DISTRICT 20 (02020) - Rep 2008-2012, Dem 2016-2020 based on actual election data
           "02020", 2010, 1, "actual_election",  "02020", 2011, 1, "actual_election",
           "02020", 2012, 1, "actual_election",  "02020", 2013, 1, "actual_election",
           "02020", 2014, 1, "actual_election",  "02020", 2015, 1, "actual_election",
@@ -1613,7 +1244,6 @@ if (nrow(all_political_results) == 0) {
           "02020", 2020, 0, "actual_election",  "02020", 2021, 0, "actual_election",
           "02020", 2022, 0, "actual_election"
         ) %>%
-          # Add remaining Alaska counties using Republican pattern
           bind_rows(
             expand_grid(
               GEOID = c("02050", "02060", "02068", "02070", "02090", "02100", "02105", 
@@ -1623,12 +1253,11 @@ if (nrow(all_political_results) == 0) {
               year = 2010:2022
             ) %>%
               mutate(
-                political_affiliation = 1,  # Republican
+                political_affiliation = 1,
                 source = "alaska_pattern"
               )
           )
         
-        # Apply Alaska imputation to missing observations
         my_data_with_spatial_g <- my_data_with_spatial_g %>%
           left_join(
             alaska_imputation %>% 
@@ -1643,7 +1272,6 @@ if (nrow(all_political_results) == 0) {
           ) %>%
           select(-political_affiliation_alaska, -source)
         
-        # Final check
         final_missing <- sum(is.na(my_data_with_spatial_g$political_affiliation))
         alaska_imputed <- sum(my_data_with_spatial_g$political_imputed == 1, na.rm = TRUE)
         
@@ -1667,18 +1295,23 @@ if (nrow(all_political_results) == 0) {
 }
 
 
-
+# =============================================================================
+# REGRESSIONS -- UPDATED
+# mental_health_providers, frequent_mental_distress, and excessive_drinking
+# REMOVED from every model below. alcohol_deaths_per_100k ADDED.
+# poor_mental_health_days RETAINED. Controls otherwise match the crude-
+# mortality script's model set exactly.
+# =============================================================================
 
 ### estimating the effects  ###
-
 did_no_spill <- felm(
   age_adjusted_rate_per_100k ~ D_it+ population_density +
     prop_black + prop_asian + prop_other + prop_hispanic +     
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   + fa_waiting_period + fa_cap + fa_min_age_21
   | GEOID + year        # Fixed Effects
   | 0                    # No instrumental variables
@@ -1697,8 +1330,8 @@ did_spill_spatial <- felm(
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   | GEOID + state_year | 0 | state, 
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$population_total
@@ -1714,8 +1347,8 @@ did_spill_social <- felm(
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   | GEOID + state_year | 0 | state, 
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$population_total
@@ -1724,15 +1357,14 @@ did_spill_social <- felm(
 summary(did_spill_social)
 
 ### social-spatial exposure ###
-
 did_spill_social_spatial <- felm(
   age_adjusted_rate_per_100k~ ERPO_exposure +  InvDist_exposure + population_density +
     prop_black + prop_asian + prop_other + prop_hispanic +     
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   | GEOID + state_year | 0 |state ,
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$ACS_TOT_POP_WT
@@ -1741,16 +1373,12 @@ did_spill_social_spatial <- felm(
 summary(did_spill_social_spatial)
 
 ### creating plots ### 
-
-## 2 ▸ Dot-whisker plot matching the mock-up
 ci_df <- bind_rows(
   tidy(did_spill_social,            conf.int = TRUE) |> mutate(model = "indirect social network exposure"),
   tidy(did_spill_social_spatial, conf.int = TRUE) |> mutate(model = "indirect social network exposure (controls for Spatial Exposure)")
 ) |>
-  filter(term == "ERPO_exposure")         # keep only the peer-exposure coefficient
+  filter(term == "ERPO_exposure")
 
-
-## 2 ▸ Dot-whisker plot matching the mock-up
 ggplot(ci_df,
        aes(x = estimate,
            y = factor(model, levels = c(
@@ -1771,19 +1399,14 @@ ggplot(ci_df,
     "indirect social network exposure (controls for Spatial Exposure)" =
       "indirect social network exposure\n(controls for Spatial Exposure)"
   ))  +
-  
-  ## axis labels
   labs(x = "Change in focal-county age-adjusted suicide mortality (per 100,000)\nfor a one-SD increase in ERPO social exposure", y = NULL) +
-  
-  ## styling
   theme_classic(base_size = 12) +
   theme(
     panel.grid.major.y = element_line(colour = "grey85"),
     axis.ticks.y      = element_blank()
   )
-### getting the stargrazer table ###
 
-### STARGAZER PLOTS ###
+### getting the stargrazer table -- UPDATED covariate.labels ###
 stargazer(
   did_no_spill, 
   did_spill_social, 
@@ -1793,8 +1416,8 @@ stargazer(
   column.labels = c("Direct Effect", "Indirect Social Network Exposure", "Robust Indirect Social Network Exposure"),
   dep.var.labels = "Deaths per 100K",
   covariate.labels = c(
-    "ERPO",                       # from did_no_spill
-    "ERPO Social Exposure", # ERPO_exposure in did_spill_social
+    "ERPO",
+    "ERPO Social Exposure",
     "ERPO Spatial Exposure",
     "Population density",
     "Percent Asian",
@@ -1808,105 +1431,74 @@ stargazer(
     "Political Affiliation",
     "COVID-19 deaths per 100k",
     "Drug-overdose deaths per 100k",
+    "Alcohol-related deaths per 100k",
     "Poor mental health days",
-    "Mental health providers",
-    "Frequent mental distress",
-    "Excessive drinking",
     "Firearm: waiting period",
     "Firearm: child-access prevention",
     "Firearm: minimum purchase age 21"
-  )
-  ,
+  ),
   keep.stat = c("n", "rsq", "adj.rsq", "f"),
   no.space = TRUE,
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"  # Save the output directly to a .tex file
+  out = "output_table.tex"
 )
+
 ### social proximity and spatial proximity ####
-### deaths social proximity ####
-# Subset and rename columns
-#Preparing `social_df` with necessary columns
 social_df <- my_data_with_spatial_g[, c("GEOID", "population_total", "age_adjusted_rate_per_100k")]
 colnames(social_df)[1] <- "fr_loc"
 colnames(social_df)[3] <- "deaths_per_capita"
 social_df <- social_df[order(social_df$fr_loc), ]
 
-# Reading and processing the TSV file
 df_0 <- read_tsv("C:/Users/kusha/Desktop/opioid-sci/Data for Paper/SCI/county_county.tsv")
 df_1 <- df_0 %>%
   filter(user_loc %in% social_df$fr_loc & fr_loc %in% social_df$fr_loc) %>%
   filter(!duplicated(paste0(pmax(user_loc, fr_loc), pmin(user_loc, fr_loc))))
 
-# Preparing data for adjacency matrix
 df_for_matrix_weights <- df_1 %>% select(user_loc, fr_loc, scaled_sci)
 nodes <- social_df %>% select(fr_loc) %>% distinct()
 
-# Create adjacency matrix
 k <- graph.data.frame(df_for_matrix_weights, directed = FALSE, vertices = nodes)
 
-
-# Adjusting weights by population
 population <- my_data_with_spatial_g %>%
   group_by(GEOID) %>%
   summarise(population = round(mean(population_total, na.rm = TRUE))) %>%
   filter(GEOID %in% nodes$fr_loc) %>%
-  arrange(match(GEOID, nodes$fr_loc))  # Ensure order matches the adjacency matrix
+  arrange(match(GEOID, nodes$fr_loc))
 
 pop_vector <- population$population
 
-
-### social and spatial proximity ###
-
-## --- 1A  social-network weights  w_ij  ---------------------------------
-## Inputs:  scaled_sci (SCI_ij), pop_vector (n_j), nodes$GEOID
-
-# 1.1  adjacency matrix of SCI_ij   (symmetric, zero diagonal)
 W   <- as_adjacency_matrix(k, attr = "scaled_sci", sparse = TRUE)
 diag(W) <- 0
 
-# 1.2  multiply each column j by population n_j
 W   <- sweep(W, 2, pop_vector, `*`)
 
-# 1.3  row-normalise   ⇒   Σ_{j≠i} w_ij = 1
 W   <- sweep(W, 1, rowSums(W), `/`)
 W[is.na(W)] <- 0                        
 
-
-## --- 1B  spatial-proximity weights  a_ij  ------------------------------
-## Inputs:  distance_km matrix (same ordering as nodes$GEOID)
-
-A   <- InvDistMat(distance_km)        # element = 1/d_ij  (diag = ∞ handled)
+A   <- InvDistMat(distance_km)
 diag(A) <- 0
-A  <- sweep(A, 1, rowSums(A), '/')   # row-normalise
+A  <- sweep(A, 1, rowSums(A), '/')
 
-# convert to data.table for speed
 setDT(my_data_with_spatial_g)
 setkey(my_data_with_spatial_g, GEOID)
 
-# result containers
 my_data_with_spatial_g[, `:=` (s_minus_i = NA_real_,
                                d_minus_i = NA_real_)]
 
 years <- sort(unique(my_data_with_spatial_g$year))
 
-
-### calculation step ###
 for (yr in years) {
   
   idx <- match(my_data_with_spatial_g[year == yr, GEOID], nodes$fr_loc)
   
-  ## y_t is the vector of OOD rates for year t in matrix order
   y_t <- my_data_with_spatial_g[year == yr][order(idx), age_adjusted_rate_per_100k]
   
-  ## social spill-over
   svec <- W[idx, , drop = FALSE] %*% y_t
   
-  ## spatial spill-over
   dvec <- A[idx, , drop = FALSE] %*% y_t
   
-  ## write back
   my_data_with_spatial_g[year == yr, `:=` (s_minus_i = as.numeric(svec),
                                            d_minus_i = as.numeric(dvec))]
 }
@@ -1914,7 +1506,7 @@ for (yr in years) {
 my_data_with_spatial_g[,  s_minus_i_z := as.numeric(scale(s_minus_i))]
 my_data_with_spatial_g[,  d_minus_i_z := as.numeric(scale(d_minus_i))]
 
-## two-way fixed effect for  social and spatial proximity ###
+## two-way fixed effect for social and spatial proximity -- UPDATED covariates
 proximity <- felm(
   age_adjusted_rate_per_100k ~ s_minus_i_z +
     population_density +
@@ -1922,8 +1514,8 @@ proximity <- felm(
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS 
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   + fa_waiting_period + fa_cap + fa_min_age_21
   | GEOID + year | 0 | state, 
   data = my_data_with_spatial_g,
@@ -1939,8 +1531,8 @@ socio_spatial_proximity <-  felm(
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS 
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   + fa_waiting_period + fa_cap + fa_min_age_21
   | GEOID + year | 0 | state, 
   data = my_data_with_spatial_g,
@@ -1950,15 +1542,12 @@ socio_spatial_proximity <-  felm(
 summary(socio_spatial_proximity)
 
 ## 1 ▸ Extract 95% CIs for the two peer-exposure terms
-## 1 ▸ Assemble the CI data
 ci_df <- bind_rows(
   tidy(proximity,            conf.int = TRUE) |> mutate(model = "social"),
   tidy(socio_spatial_proximity, conf.int = TRUE) |> mutate(model = "socio-spatial")
 ) |>
-  filter(term == "s_minus_i_z")         # keep only the peer-exposure coefficient
+  filter(term == "s_minus_i_z")
 
-
-## 2 ▸ Dot-whisker plot matching the mock-up
 ggplot(ci_df,
        aes(x = estimate,
            y = factor(model, levels = c("socio-spatial", "social")),
@@ -1970,15 +1559,12 @@ ggplot(ci_df,
   scale_colour_manual(values = c("social" = "red",
                                  "socio-spatial" = "blue"),
                       guide = "none") +
-  ## y-axis tick labels -> 'With' (socio-spatial) and 'Without' (social)
   scale_y_discrete(labels = c("socio-spatial" = "Model 2",
                               "social"         = "Model 1")) +
-  ## axis labels
   labs(
     x = "Change in focal-county age-adjusted suicide mortality (per 100,000)\nfor a one-SD increase in socially proximal counties suicide rate",
     y = NULL
   ) +
-  ## larger fonts (x-ticks and x-label)
   theme_classic(base_size = 12) +
   theme(
     axis.text.x  = element_text(size = 13),
@@ -1986,8 +1572,7 @@ ggplot(ci_df,
     axis.text.y  = element_text(size = 13)
   )
 
-### creating the table for reression results relating to proximity ###
-
+### creating the table for reression results relating to proximity -- UPDATED covariate.labels ###
 stargazer(
   proximity,
   socio_spatial_proximity,
@@ -2018,10 +1603,8 @@ stargazer(
     "Percent with less than high school education",
     "COVID-19 deaths per 100k",
     "Drug-overdose deaths per 100k",
+    "Alcohol-related deaths per 100k",
     "Poor mental health days",
-    "Mental health providers",
-    "Frequent mental distress",
-    "Excessive drinking",
     "Firearm: waiting period",
     "Firearm: child-access prevention",
     "Firearm: minimum purchase age 21"
@@ -2035,16 +1618,15 @@ stargazer(
 )
 
 
-## robustness check with age_adjusted mortality including social proximity ####
-
+## robustness check with age_adjusted mortality including social proximity -- UPDATED covariates
 did_spill_social_spatial_robustness_age_adjusted <- felm(
   age_adjusted_rate_per_100k~  ERPO_exposure +  InvDist_exposure + s_minus_i_z + population_density +
     prop_black + prop_asian + prop_other + prop_hispanic +     
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   | GEOID + state_year | 0 |state ,
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$ACS_TOT_POP_WT
@@ -2054,7 +1636,6 @@ summary(did_spill_social_spatial_robustness_age_adjusted)
 
 
 ### reading without age_adjusted_mortality file ####
-
 df_suicide_mortality_2010_2022 <- read_csv(
   "C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/without_age_adjusted_mortality_nvss_2010_2022.csv",
   col_types = cols(GEOID = col_character())
@@ -2068,9 +1649,11 @@ df_suicide_mortality_2010_2022 <- df_suicide_mortality_2010_2022 %>%
   mutate(GEOID = sprintf("%05d", as.integer(GEOID)), year = as.integer(year)) %>%
   left_join(covid_full,    by = c("GEOID","year")) %>%
   left_join(overdose_full, by = c("GEOID","year")) %>%
+  left_join(alcohol_full,  by = c("GEOID","year")) %>%
   left_join(chr_panel,     by = c("GEOID","year")) %>%
   mutate(covid_deaths_per_100k    = replace_na(covid_deaths_per_100k, 0),
-         overdose_deaths_per_100k = replace_na(overdose_deaths_per_100k, 0)) %>%
+         overdose_deaths_per_100k = replace_na(overdose_deaths_per_100k, 0),
+         alcohol_deaths_per_100k  = replace_na(alcohol_deaths_per_100k, 0)) %>%
   arrange(GEOID, year) %>% group_by(GEOID) %>%
   fill(any_of(names(mh_patterns)), .direction = "downup") %>% ungroup()
 df_suicide_mortality_2010_2022[.new_cont] <- lapply(df_suicide_mortality_2010_2022[.new_cont], zstd_narm)
@@ -2086,8 +1669,8 @@ did_spill_social_spatial_robustness <- felm(
     ACS_MEDIAN_HH_INC + 
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
-  + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + covid_deaths_per_100k + overdose_deaths_per_100k + alcohol_deaths_per_100k
+  + poor_mental_health_days
   | GEOID + state_year | 0 |state ,
   data = df_suicide_mortality_2010_2022,
   weights = df_suicide_mortality_2010_2022$ACS_TOT_POP_WT
@@ -2132,8 +1715,7 @@ ggplot(ci_df_robust,
     axis.text.y  = element_text(size = 13)
   )
 
-### stargrazer table #####
-
+### stargrazer table -- UPDATED covariate.labels #####
 stargazer(
   did_spill_social_spatial_robustness,
   type = "latex",
@@ -2141,7 +1723,7 @@ stargazer(
   column.labels = "Robustness Check controlling for $s_{-it}$",
   dep.var.labels = "Deaths per 100K",
   covariate.labels = c(
-    "ERPO Social Exposure", # ERPO_exposure in did_spill_social
+    "ERPO Social Exposure",
     "ERPO Spatial Exposure",
     "Deaths in social proximity $s_{-it}$", 
     "Population density",
@@ -2159,17 +1741,15 @@ stargazer(
     "Political Affiliation",
     "COVID-19 deaths per 100k",
     "Drug-overdose deaths per 100k",
-    "Poor mental health days",
-    "Mental health providers",
-    "Frequent mental distress",
-    "Excessive drinking"
+    "Alcohol-related deaths per 100k",
+    "Poor mental health days"
   ),
   keep.stat = c("n", "rsq", "adj.rsq", "f"),
   no.space = TRUE,
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"  # Save the output directly to a .tex file
+  out = "output_table.tex"
 )
 
 stargazer(
@@ -2178,8 +1758,8 @@ stargazer(
   title = "Effect of Policy Exposure on Death Rates",
   column.labels = "Robustness Check controlling for $s_{-it}$",
   dep.var.labels = "Deaths per 100K",
-  covariate.labels = c(                   # from did_no_spill
-    "ERPO Social Exposure", # ERPO_exposure in did_spill_social
+  covariate.labels = c(
+    "ERPO Social Exposure",
     "ERPO Spatial Exposure",
     "Deaths in social proximity $\\tilde{s}_{-it}$",
     "Population density",
@@ -2194,16 +1774,13 @@ stargazer(
     "Political Affiliation",
     "COVID-19 deaths per 100k",
     "Drug-overdose deaths per 100k",
-    "Poor mental health days",
-    "Mental health providers",
-    "Frequent mental distress",
-    "Excessive drinking"
-  )
-  ,
+    "Alcohol-related deaths per 100k",
+    "Poor mental health days"
+  ),
   keep.stat = c("n", "rsq", "adj.rsq", "f"),
   no.space = TRUE,
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"  # Save the output directly to a .tex file
+  out = "output_table.tex"
 )
