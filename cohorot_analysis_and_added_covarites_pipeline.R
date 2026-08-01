@@ -245,18 +245,28 @@ pop_lookup <- my_data_with_spatial_g %>% as_tibble() %>%
 all_geoids <- unique(my_data_with_spatial_g$GEOID)
 scaffold <- expand.grid(GEOID = all_geoids, year = 2010:2022, stringsAsFactors = FALSE) %>% as_tibble()
 
-## 4a. COVID-19 cumulative deaths per 100k (NYT; 0 for 2010-2019) -------------
-##     Year FE absorb the common shock; identified from within-year cross-county
-##     variation in 2020-2022. No special treatment for the all-zero years.
+## 4a. COVID-19 deaths per 100k -- FIXED to true annual counts ---------------
+##     NYT's `deaths` is a cumulative running total, not a period count. max()
+##     within (GEOID, year) gives cumulative deaths THROUGH that year, not
+##     deaths DURING that year. This differences consecutive year-end cumulative
+##     values, per county, for the true annual count. pmax(...,0) guards against
+##     NYT's documented rare downward revisions. Year FE absorb the common shock.
 covid_raw <- read_csv("https://raw.githubusercontent.com/nytimes/covid-19-data/master/us-counties.csv",
                       show_col_types = FALSE)
 covid_panel <- covid_raw %>% filter(!is.na(fips)) %>%
   mutate(GEOID = sprintf("%05d", as.integer(fips)), year = year(date)) %>%
-  group_by(GEOID, year) %>% summarise(covid_deaths_cum = max(deaths, na.rm = TRUE), .groups = "drop")
+  group_by(GEOID, year) %>%
+  summarise(covid_deaths_cum_year_end = max(deaths, na.rm = TRUE), .groups = "drop") %>%
+  arrange(GEOID, year) %>%
+  group_by(GEOID) %>%
+  mutate(covid_deaths_annual = covid_deaths_cum_year_end - lag(covid_deaths_cum_year_end, default = 0),
+         covid_deaths_annual = pmax(covid_deaths_annual, 0)) %>%
+  ungroup() %>%
+  select(GEOID, year, covid_deaths_annual)
 covid_full <- scaffold %>% left_join(covid_panel, by = c("GEOID","year")) %>%
-  mutate(covid_deaths_cum = replace_na(covid_deaths_cum, 0)) %>%
+  mutate(covid_deaths_annual = replace_na(covid_deaths_annual, 0)) %>%
   left_join(pop_lookup, by = c("GEOID","year")) %>%
-  mutate(covid_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, covid_deaths_cum/ACS_TOT_POP_WT*1e5, 0)) %>%
+  mutate(covid_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, covid_deaths_annual/ACS_TOT_POP_WT*1e5, 0)) %>%
   select(GEOID, year, covid_deaths_per_100k)
 
 ## 4b. Drug-overdose deaths per 100k (substance-use proxy) --------------------
@@ -280,17 +290,43 @@ overdose_full <- scaffold %>% left_join(overdose_raw, by = c("GEOID","year")) %>
   mutate(overdose_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, overdose_deaths/ACS_TOT_POP_WT*1e5, 0)) %>%
   select(GEOID, year, overdose_deaths_per_100k)
 
+## 4b2. Alcohol-related deaths per 100k (NVSS, NCHS "alcohol-induced" def.) ---
+##     Computed directly from the mortality files, like the suicide outcome.
+##     X65 (intentional self-poisoning by alcohol) is DELIBERATELY EXCLUDED: it
+##     falls inside suicide_codes (X60:X84), so including it would double-count
+##     deaths already in the outcome -- same reason overdose_codes starts at X40.
+##     Occurrence-based, matching this script's suicide-outcome convention.
+alcohol_prefixes <- c("E244","F10","G312","G621","G721","I426","K292","K70",
+                      "K852","K860","R780","X45","Y15")  # X65 omitted (overlaps suicide)
+alcohol_pattern <- paste0("^(", paste(alcohol_prefixes, collapse = "|"), ")")
+summarise_alcohol <- function(mort_df) {
+  mort_df %>% filter(stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>%
+    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
+           year = data.year, state_abbr = state.occurrence) %>%
+    group_by(year, state_abbr, county_fips) %>% summarise(alcohol_deaths = n(), .groups = "drop") %>%
+    left_join(state_codes, by = "state_abbr") %>%
+    mutate(GEOID = paste0(state_fips, county_fips)) %>% select(year, GEOID, alcohol_deaths)
+}
+alcohol_raw <- bind_rows(lapply(mort_list, summarise_alcohol), .id = "year_list") %>%
+  mutate(year = as.integer(year)) %>% select(year, GEOID, alcohol_deaths)
+alcohol_full <- scaffold %>% left_join(alcohol_raw, by = c("GEOID","year")) %>%
+  mutate(alcohol_deaths = replace_na(alcohol_deaths, 0L)) %>%
+  left_join(pop_lookup, by = c("GEOID","year")) %>%
+  mutate(alcohol_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, alcohol_deaths/ACS_TOT_POP_WT*1e5, 0)) %>%
+  select(GEOID, year, alcohol_deaths_per_100k)
+# Verify (should return 0): no overlap with the suicide outcome.
+# bind_rows(lapply(mort_list, function(df) df %>% select(ucod.icd.10))) %>%
+#   filter(ucod.icd.10 %in% suicide_codes,
+#         stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>% nrow()
+
 ## 4c. County Health Rankings measures ----------------------------------------
-##     Mental-health measures plus EXCESSIVE DRINKING (v049), the alcohol
-##     availability/control proxy recommended over alcohol-related death rates
-##     because it lies on the causal pathway:
-##       alcohol control laws -> excessive drinking -> alcohol-related death.
+##     poor_mental_health_days ONLY. mental_health_providers, frequent_mental_
+##     distress, and excessive_drinking removed (too much missing/unstable data
+##     across 2010-2022; see diagnostics). Alcohol signal is now captured by the
+##     NVSS-derived alcohol_deaths_per_100k (4b2) instead of CHR v049.
 chr_folder <- "C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/chr_csvs"
 dir.create(chr_folder, showWarnings = FALSE, recursive = TRUE)
-mh_patterns <- c(poor_mental_health_days  = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy",
-                 mental_health_providers  = "^v062_rawvalue$|mental.*health.*provider",
-                 frequent_mental_distress = "^v145_rawvalue$|frequent.*mental.*distress",
-                 excessive_drinking       = "^v049_rawvalue$|excessive.*drink")
+mh_patterns <- c(poor_mental_health_days  = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy")
 base1 <- "https://www.countyhealthrankings.org/sites/default/files/"
 base2 <- "https://www.countyhealthrankings.org/sites/default/files/media/document/"
 chr_urls <- c("2010"=paste0(base1,"analytic_data2010.csv"),"2011"=paste0(base1,"analytic_data2011.csv"),
@@ -362,10 +398,12 @@ my_data_with_spatial_g <- my_data_with_spatial_g %>%
   as_tibble() %>%
   left_join(covid_full,    by = c("GEOID","year")) %>%
   left_join(overdose_full, by = c("GEOID","year")) %>%
+  left_join(alcohol_full,  by = c("GEOID","year")) %>%
   left_join(chr_panel,     by = c("GEOID","year")) %>%
   left_join(firearm_policy, by = c("state","year")) %>%
   mutate(covid_deaths_per_100k    = replace_na(covid_deaths_per_100k, 0),
          overdose_deaths_per_100k = replace_na(overdose_deaths_per_100k, 0),
+         alcohol_deaths_per_100k  = replace_na(alcohol_deaths_per_100k, 0),
          across(any_of(fa_cols), ~ replace_na(.x, 0L)))
 
 # bridge CHR gap years within county (downup), then we standardize below
@@ -379,10 +417,12 @@ base_covars    <- c("population_density","ACS_PCT_AGE_U18","ACS_PCT_AGE_18_44","
                     "prop_asian","prop_black","prop_other","prop_hispanic","ACS_MEDIAN_HH_INC",
                     "ACS_PCT_ENGL_NOT_WELL","ACS_PCT_UNEMPLOY","ACS_PCT_LT_HS")
 health_covars  <- intersect(c("covid_deaths_per_100k","overdose_deaths_per_100k",
+                              "alcohol_deaths_per_100k",
                               names(mh_patterns)), names(my_data_with_spatial_g))
 firearm_covars <- intersect(c("fa_waiting_period","fa_cap","fa_min_age_21"), names(my_data_with_spatial_g))
 
 std_continuous <- c(base_covars, "covid_deaths_per_100k", "overdose_deaths_per_100k",
+                    "alcohol_deaths_per_100k",
                     intersect(names(mh_patterns), names(my_data_with_spatial_g)))
 my_data_with_spatial_g[std_continuous] <- lapply(my_data_with_spatial_g[std_continuous], zstd)
 # preserve N: CHR measures with no coverage become 0 (the standardized mean)
@@ -443,6 +483,11 @@ socio_spatial_proximity <- felm(as.formula(paste0("death_rates_per_100_k ~ s_min
                                 data = my_data_with_spatial_g, weights = my_data_with_spatial_g$ACS_TOT_POP_WT)
 summary(proximity); summary(socio_spatial_proximity)
 
+# ---- output folder: all tables/figures/CSVs save here ----------------------
+cohort_out <- "C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/cohort_analysis"
+dir.create(cohort_out, showWarnings = FALSE, recursive = TRUE)
+op <- function(f) file.path(cohort_out, f)   # prefix any filename with the folder
+
 modelsummary(list("Social only" = proximity, "Socio-spatial" = socio_spatial_proximity),
              gof_map = c("nobs","r.squared"), stars = c("*"=.1,"**"=.05,"***"=.01),
              output = op("table1_proximity_extended.tex"))
@@ -461,7 +506,7 @@ covs <- covs_h1   # <<< consistency: identical covariates as the H1 models
 S <- as.matrix(igraph::as_adjacency_matrix(k, attr = "scaled_sci", sparse = FALSE))
 S <- S[match(ord, rownames(S)), match(ord, colnames(S))]; diag(S) <- 0; storage.mode(S) <- "double"
 
-out_dir <- "C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/reviewer_response_R1_2_R3_1"
+out_dir <- "C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/cohort_analysis"
 dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 op <- function(f) file.path(out_dir, f)
 ## 8.1 Validity: SCI vs 1/distance per county pair ----------------------------
@@ -814,10 +859,8 @@ lab_lookup <- c(
   ACS_PCT_LT_HS             = "Percent with less than high school education",
   covid_deaths_per_100k     = "COVID-19 deaths per 100k",
   overdose_deaths_per_100k  = "Drug-overdose deaths per 100k",
+  alcohol_deaths_per_100k   = "Alcohol-related deaths per 100k",
   poor_mental_health_days   = "Poor mental health days",
-  mental_health_providers   = "Mental health providers",
-  frequent_mental_distress  = "Frequent mental distress",
-  excessive_drinking        = "Excessive drinking",
   fa_waiting_period         = "Firearm: waiting period",
   fa_cap                    = "Firearm: child-access prevention",
   fa_min_age_21             = "Firearm: minimum purchase age 21")
@@ -883,15 +926,15 @@ stargazer(as.data.frame(combined), summary = FALSE, rownames = FALSE, type = "la
                     "state-clustered SEs; exposure standardized within stratum (per 1 SD).",
                     "Col. 1: outcome in deaths/100k. Col. 2: outcome standardized using the",
                     "population-weighted SD (comparable across cohorts). Controls = the extended",
-                    "H1 set (Table 1; incl. COVID-19, drug-overdose, mental-health, and excessive-",
-                    "drinking covariates, plus firearm policies), with age-composition shares",
+                    "H1 set (Table 1; incl. COVID-19, drug-overdose, alcohol-related, mental-",
+                    "health covariates, plus firearm policies), with age-composition shares",
                     "dropped for the age and age x sex cohorts.",
                     "*p<.1; **p<.05; ***p<.01."),
           op("tab_subgroup_combined.tex"))
 
 kbl(combined %>% select(-Subgroup), format = "latex", booktabs = TRUE, escape = FALSE,
     col.names = c("Social proximity, deaths/100k", "Social proximity, std. $\\beta$ (wtd)", "N"),
-    caption = "Social proximity and county-level suicide mortality across subgroups. Each row is a separate two-way fixed effects model (county and year fixed effects), population-weighted, with state-clustered standard errors; the social-proximity exposure is standardized within stratum (per one-standard-deviation increase). Column 1 reports the outcome in deaths per 100,000; column 2 standardizes the outcome using the population-weighted standard deviation, giving a coefficient comparable across cohorts. All models adjust for the extended covariate set of the main analysis (Table 1), including the COVID-19, drug-overdose, mental-health, and excessive-drinking covariates and the firearm policies, with the three age-composition shares omitted for the age and age-by-sex cohorts. $^{*}p<0.1$; $^{**}p<0.05$; $^{***}p<0.01$.") %>%
+    caption = "Social proximity and county-level suicide mortality across subgroups. Each row is a separate two-way fixed effects model (county and year fixed effects), population-weighted, with state-clustered standard errors; the social-proximity exposure is standardized within stratum (per one-standard-deviation increase). Column 1 reports the outcome in deaths per 100,000; column 2 standardizes the outcome using the population-weighted standard deviation, giving a coefficient comparable across cohorts. All models adjust for the extended covariate set of the main analysis (Table 1), including the COVID-19, drug-overdose, alcohol-related, and mental-health covariates and the firearm policies, with the three age-composition shares omitted for the age and age-by-sex cohorts. $^{*}p<0.1$; $^{**}p<0.05$; $^{***}p<0.01$.") %>%
   pack_rows("By age",             1, 3) %>%
   pack_rows("By sex",             4, 5) %>%
   pack_rows("By age and sex",     6, 11) %>%
