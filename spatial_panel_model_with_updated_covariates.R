@@ -250,15 +250,26 @@ pop_lookup <- my_data_with_spatial_g %>% select(GEOID, year, ACS_TOT_POP_WT) %>%
 all_geoids <- unique(my_data_with_spatial_g$GEOID)
 scaffold   <- expand.grid(GEOID = all_geoids, year = 2010:2022, stringsAsFactors = FALSE) %>% as_tibble()
 
-## 4a. COVID-19 cumulative deaths per 100k (NYT; 0 for 2010-2019) -------------
+## 4a. COVID-19 deaths per 100k -- FIXED to true annual counts ---------------
+##     NYT's `deaths` is a cumulative running total, not a period count; max()
+##     within (GEOID, year) therefore gives cumulative deaths THROUGH that year.
+##     Difference consecutive year-end cumulative values per county for the true
+##     annual count; pmax(...,0) guards against NYT's rare downward revisions.
 covid_raw <- read_csv("https://raw.githubusercontent.com/nytimes/covid-19-data/master/us-counties.csv", show_col_types = FALSE)
 covid_panel <- covid_raw %>% filter(!is.na(fips)) %>%
   mutate(GEOID = pad5(fips), year = year(date)) %>%
-  group_by(GEOID, year) %>% summarise(covid_deaths_cum = max(deaths, na.rm = TRUE), .groups = "drop")
+  group_by(GEOID, year) %>%
+  summarise(covid_deaths_cum_year_end = max(deaths, na.rm = TRUE), .groups = "drop") %>%
+  arrange(GEOID, year) %>%
+  group_by(GEOID) %>%
+  mutate(covid_deaths_annual = covid_deaths_cum_year_end - lag(covid_deaths_cum_year_end, default = 0),
+         covid_deaths_annual = pmax(covid_deaths_annual, 0)) %>%
+  ungroup() %>%
+  select(GEOID, year, covid_deaths_annual)
 covid_full <- scaffold %>% left_join(covid_panel, by = c("GEOID","year")) %>%
-  mutate(covid_deaths_cum = replace_na(covid_deaths_cum, 0)) %>%
+  mutate(covid_deaths_annual = replace_na(covid_deaths_annual, 0)) %>%
   left_join(pop_lookup, by = c("GEOID","year")) %>%
-  mutate(covid_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, covid_deaths_cum/ACS_TOT_POP_WT*1e5, 0)) %>%
+  mutate(covid_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, covid_deaths_annual/ACS_TOT_POP_WT*1e5, 0)) %>%
   select(GEOID, year, covid_deaths_per_100k)
 
 ## 4b. Drug-overdose deaths per 100k (EXCLUDES X60-X64 = suicide outcome) -----
@@ -279,15 +290,42 @@ overdose_full <- scaffold %>% left_join(overdose_raw, by = c("GEOID","year")) %>
   mutate(overdose_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, overdose_deaths/ACS_TOT_POP_WT*1e5, 0)) %>%
   select(GEOID, year, overdose_deaths_per_100k)
 
-## 4c. County Health Rankings: mental-health measures + EXCESSIVE DRINKING -----
-##     Excessive drinking (v049) is the alcohol-availability/control proxy,
-##     chosen over alcohol-related death rates because it lies on the causal
-##     pathway: alcohol control laws -> excessive drinking -> alcohol-related death.
+## 4b2. Alcohol-related deaths per 100k (NVSS, NCHS "alcohol-induced" def.) ---
+##     Computed directly from the mortality files, like the suicide outcome.
+##     X65 (intentional self-poisoning by alcohol) is DELIBERATELY EXCLUDED: it
+##     falls inside suicide_codes (X60:X84), so including it would double-count
+##     deaths already in the outcome -- same reason overdose_codes starts at X40.
+##     Occurrence-based, matching this script's suicide-outcome convention.
+alcohol_prefixes <- c("E244","F10","G312","G621","G721","I426","K292","K70",
+                      "K852","K860","R780","X45","Y15")  # X65 omitted (overlaps suicide)
+alcohol_pattern <- paste0("^(", paste(alcohol_prefixes, collapse = "|"), ")")
+summarise_alcohol <- function(mort_df) {
+  mort_df %>% filter(stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>%
+    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
+           year = data.year, state_abbr = state.occurrence) %>%
+    group_by(year, state_abbr, county_fips) %>% summarise(alcohol_deaths = n(), .groups = "drop") %>%
+    left_join(state_codes, by = "state_abbr") %>%
+    mutate(GEOID = paste0(state_fips, county_fips)) %>% select(year, GEOID, alcohol_deaths)
+}
+alcohol_raw <- bind_rows(lapply(mort_list, summarise_alcohol), .id = "year_list") %>%
+  mutate(year = as.integer(year)) %>% select(year, GEOID, alcohol_deaths)
+alcohol_full <- scaffold %>% left_join(alcohol_raw, by = c("GEOID","year")) %>%
+  mutate(alcohol_deaths = replace_na(alcohol_deaths, 0L)) %>%
+  left_join(pop_lookup, by = c("GEOID","year")) %>%
+  mutate(alcohol_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, alcohol_deaths/ACS_TOT_POP_WT*1e5, 0)) %>%
+  select(GEOID, year, alcohol_deaths_per_100k)
+# Verify (should return 0): no overlap with the suicide outcome.
+# bind_rows(lapply(mort_list, function(df) df %>% select(ucod.icd.10))) %>%
+#   filter(ucod.icd.10 %in% suicide_codes,
+#         stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>% nrow()
+
+## 4c. County Health Rankings -- poor_mental_health_days ONLY -----------------
+##     mental_health_providers, frequent_mental_distress, and excessive_drinking
+##     removed (too much missing/unstable data across 2010-2022; see diagnostics).
+##     Alcohol signal is now captured by the NVSS-derived alcohol_deaths_per_100k
+##     (Section 4b2) rather than CHR v049 excessive drinking.
 dir.create(CHR_DIR, showWarnings = FALSE, recursive = TRUE)
-mh_patterns <- c(poor_mental_health_days  = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy",
-                 mental_health_providers  = "^v062_rawvalue$|mental.*health.*provider",
-                 frequent_mental_distress = "^v145_rawvalue$|frequent.*mental.*distress",
-                 excessive_drinking       = "^v049_rawvalue$|excessive.*drink")
+mh_patterns <- c(poor_mental_health_days  = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy")
 base1 <- "https://www.countyhealthrankings.org/sites/default/files/"
 base2 <- "https://www.countyhealthrankings.org/sites/default/files/media/document/"
 chr_urls <- c("2010"=paste0(base1,"analytic_data2010.csv"),"2011"=paste0(base1,"analytic_data2011.csv"),
@@ -357,10 +395,12 @@ if (file.exists(RAND_XLSX)) {
 my_data_with_spatial_g <- my_data_with_spatial_g %>%
   left_join(covid_full,    by = c("GEOID","year")) %>%
   left_join(overdose_full, by = c("GEOID","year")) %>%
+  left_join(alcohol_full,  by = c("GEOID","year")) %>%
   left_join(chr_panel,     by = c("GEOID","year")) %>%
   left_join(firearm_policy, by = c("state","year")) %>%
   mutate(covid_deaths_per_100k = replace_na(covid_deaths_per_100k, 0),
          overdose_deaths_per_100k = replace_na(overdose_deaths_per_100k, 0),
+         alcohol_deaths_per_100k = replace_na(alcohol_deaths_per_100k, 0),
          across(any_of(fa_cols), ~ replace_na(.x, 0L)))
 my_data_with_spatial_g <- my_data_with_spatial_g %>% arrange(GEOID, year) %>% group_by(GEOID) %>%
   fill(any_of(names(mh_patterns)), .direction = "downup") %>% ungroup()
@@ -372,11 +412,13 @@ log_msg("Section 5: standardizing covariates ...")
 base_covars    <- c("population_density","ACS_PCT_AGE_U18","ACS_PCT_AGE_18_44","ACS_PCT_AGE_45_64",
                     "prop_asian","prop_black","prop_other","prop_hispanic","ACS_MEDIAN_HH_INC",
                     "ACS_PCT_ENGL_NOT_WELL","ACS_PCT_UNEMPLOY","ACS_PCT_LT_HS")
-health_covars  <- intersect(c("covid_deaths_per_100k","overdose_deaths_per_100k", names(mh_patterns)),
+health_covars  <- intersect(c("covid_deaths_per_100k","overdose_deaths_per_100k",
+                              "alcohol_deaths_per_100k", names(mh_patterns)),
                             names(my_data_with_spatial_g))
 firearm_covars <- intersect(c("fa_waiting_period","fa_cap","fa_min_age_21"), names(my_data_with_spatial_g))
 
 std_continuous <- c(base_covars, "covid_deaths_per_100k", "overdose_deaths_per_100k",
+                    "alcohol_deaths_per_100k",
                     intersect(names(mh_patterns), names(my_data_with_spatial_g)))
 my_data_with_spatial_g[std_continuous] <- lapply(my_data_with_spatial_g[std_continuous], zstd)
 my_data_with_spatial_g <- my_data_with_spatial_g %>%
@@ -501,12 +543,18 @@ pol_covar <- if ("political_affiliation" %in% names(my_data_with_spatial_g)) "po
 
 ## ---------------------------------------------------------------------------
 ## COVARIATE SETS (the reviewer's collinearity caveat is enforced here)
-##  - county + year FE models  : base + health + firearm + political   (covs_h1)
-##  - county + state_year FE    : base + health + political (firearm absorbed)
+##  - proximity models (m_prox, m_prox2): base + health + firearm  (covs_prox)
+##       -> political affiliation intentionally EXCLUDED, matching the paper's
+##          socio-spatial proximity table (tab:socio_spatial_model /
+##          tab:sensitivity_socio_spatial), which does not adjust for it.
+##  - direct-ERPO model (m_direct): base + health + firearm + political (covs_h1)
+##  - county + state_year FE (m_social, m_spat, m_both): base + health + political
+##       (firearm absorbed by state-year FE)                        (covs_erpo)
 ## ---------------------------------------------------------------------------
 covs_h1   <- intersect(c(base_covars, health_covars,
                          if (isTRUE(include_firearm)) firearm_covars, pol_covar),
                        names(my_data_with_spatial_g))
+covs_prox <- setdiff(covs_h1, pol_covar)   # proximity table: drop political affiliation
 covs_erpo <- intersect(c(base_covars, health_covars, pol_covar),
                        names(my_data_with_spatial_g))
 rhs <- function(v) paste(v, collapse = " + ")
@@ -695,8 +743,9 @@ fml <- function(lhs_rhs, fe, cov) as.formula(sprintf("%s + %s | %s | 0 | state",
 
 # county + year FE (firearm + political admissible)
 m_direct <- felm(fml("death_rates_per_100_k ~ D_it",        "GEOID + year", covs_h1), data = my_data_with_spatial_g, weights = W_pop)
-m_prox   <- felm(fml("death_rates_per_100_k ~ s_minus_i_z", "GEOID + year", covs_h1), data = my_data_with_spatial_g, weights = W_pop)
-m_prox2  <- felm(fml("death_rates_per_100_k ~ s_minus_i_z + d_minus_i_z", "GEOID + year", covs_h1), data = my_data_with_spatial_g, weights = W_pop)
+# proximity models use covs_prox (political affiliation dropped, per paper's proximity table)
+m_prox   <- felm(fml("death_rates_per_100_k ~ s_minus_i_z", "GEOID + year", covs_prox), data = my_data_with_spatial_g, weights = W_pop)
+m_prox2  <- felm(fml("death_rates_per_100_k ~ s_minus_i_z + d_minus_i_z", "GEOID + year", covs_prox), data = my_data_with_spatial_g, weights = W_pop)
 # county + state_year FE (out-of-state exposure; firearm absorbed -> covs_erpo)
 m_social <- felm(fml("death_rates_per_100_k ~ ERPO_exposure",                    "GEOID + state_year", covs_erpo), data = my_data_with_spatial_g, weights = W_pop)
 m_spat   <- felm(fml("death_rates_per_100_k ~ InvDist_exposure",                 "GEOID + state_year", covs_erpo), data = my_data_with_spatial_g, weights = W_pop)
@@ -711,4 +760,95 @@ modelsummary(list("ERPO social"=m_social, "ERPO spatial"=m_spat, "ERPO both"=m_b
 saveRDS(list(m_direct=m_direct, m_prox=m_prox, m_prox2=m_prox2,
              m_social=m_social, m_spat=m_spat, m_both=m_both), op_cov("updated_covariate_models.rds"))
 
-# ============================================================================= 
+# ---- stargazer tables (LaTeX), grouped to match the paper's table structure -
+#  Table A (socio-spatial proximity): social-only + socio-spatial, as in
+#           tab:socio_spatial_model / tab:sensitivity_socio_spatial. Two columns,
+#           county + year FE, firearm + political included (covs_h1).
+#  Table B (ERPO policy exposure): direct + social exposure + both, as in
+#           si_policy_exposure / policy_exposure. Three columns; column (1) is
+#           county + year FE (firearm shown), columns (2)-(3) are county +
+#           state_year FE (firearm absorbed -> blank).
+#  NOTE: covariate.labels are positional; because the pooled models differ in
+#  their leading term(s) and in whether firearm enters, eyeball the rendered
+#  tables once to confirm alignment (as with the other pooled stargazer tables
+#  in this project). This crude-outcome table retains the three age-composition
+#  shares (unlike the age-adjusted sensitivity table, which drops them).
+
+# ---- Table A: socio-spatial proximity (Model 1 = social; Model 2 = socio-spatial)
+stargazer(
+  m_prox, m_prox2,
+  type = "latex",
+  title = "Estimates of socio-spatial correlates of county-level suicide mortality obtained via two-way fixed effects regressions (crude death rates). In Model~(1), county-level suicide mortality rates are regressed on standardized deaths in social proximity ($s_{-it}$). Model~(2) additionally controls for standardized deaths in spatial proximity ($d_{-it}$). Both models include county and year fixed effects and adjust for population density, age distribution, racial/ethnic composition, median household income, limited English proficiency, unemployment, educational attainment, COVID-19 mortality, drug-overdose mortality, alcohol-related mortality, poor mental health days, and state firearm policies. Standard errors are clustered at the state level.",
+  column.labels = c("Model 1", "Model 2"),
+  dep.var.labels = "Deaths per 100K",
+  covariate.labels = c(
+    "Deaths in social proximity $s_{-it}$",
+    "Deaths in spatial proximity $d_{-it}$",
+    "Population density",
+    "Percent aged below 18",
+    "Percent aged 18-44",
+    "Percent aged 45-64",
+    "Percent Asian",
+    "Percent Black",
+    "Percent Other",
+    "Percent Hispanic",
+    "Median household income ",
+    "Percent with limited English proficiency",
+    "Percent unemployed",
+    "Percent with less than high school education",
+    "COVID-19 deaths per 100k",
+    "Drug-overdose deaths per 100k",
+    "Alcohol-related deaths per 100k",
+    "Poor mental health days",
+    "Firearm: waiting period",
+    "Firearm: child-access prevention",
+    "Firearm: minimum purchase age 21"
+  ),
+  keep.stat = c("n", "rsq", "adj.rsq", "f"),
+  no.space = TRUE, omit.stat = "ser", omit.table.layout = "n",
+  column.sep.width = "1pt",
+  out = op_cov("table_socio_spatial_proximity.tex")
+)
+
+# ---- Table B: ERPO policy exposure (Direct / Social exposure / Both)
+#  Column (1) m_direct: county + year FE  -> firearm rows populated
+#  Column (2) m_social: county + state_year FE -> firearm absorbed (blank)
+#  Column (3) m_both:   county + state_year FE -> firearm absorbed (blank)
+stargazer(
+  m_direct, m_social, m_both,
+  type = "latex",
+  title = "Estimated effects of ERPO policy exposure on county-level suicide mortality rates (deaths per 100{,}000). Column~(1) reports direct effects of local ERPO implementation with county and year fixed effects. Column~(2) reports indirect effects of ERPO social exposure with county and state--year fixed effects. Column~(3) adds ERPO spatial exposure with county and state--year fixed effects. All models adjust for population density, age distribution, racial/ethnic composition, median household income, limited English proficiency, unemployment, educational attainment, political affiliation, COVID-19 mortality, drug-overdose mortality, alcohol-related mortality, and poor mental health days; Column~(1) additionally controls for state firearm policies. Standard errors are clustered at the state level.",
+  column.labels = c("Direct Effect", "Indirect Social Network Exposure", "Robust Indirect Social Network Exposure"),
+  dep.var.labels = "Deaths per 100K",
+  covariate.labels = c(
+    "ERPO",
+    "ERPO Social Exposure",
+    "ERPO Spatial Exposure",
+    "Population density",
+    "Percent aged below 18",
+    "Percent aged 18-44",
+    "Percent aged 45-64",
+    "Percent Asian",
+    "Percent Black",
+    "Percent Other",
+    "Percent Hispanic",
+    "Median household income ",
+    "Percent with limited English proficiency",
+    "Percent unemployed",
+    "Percent with less than high school education",
+    "COVID-19 deaths per 100k",
+    "Drug-overdose deaths per 100k",
+    "Alcohol-related deaths per 100k",
+    "Poor mental health days",
+    "Firearm: waiting period",
+    "Firearm: child-access prevention",
+    "Firearm: minimum purchase age 21",
+    "Political Affiliation"
+  ),
+  keep.stat = c("n", "rsq", "adj.rsq", "f"),
+  no.space = TRUE, omit.stat = "ser", omit.table.layout = "n",
+  column.sep.width = "1pt",
+  out = op_cov("table_erpo_exposure.tex")
+)
+
+# =============================================================================
