@@ -7,7 +7,7 @@ This repository integrates multiple county-level datasets:
   National Vital Statistics System (NVSS) Multiple Cause of Death files (2010–2022), restricted to suicide deaths identified using ICD-10 codes: **X60–X84, Y87.0**. Deaths were aggregated annually and standardized per 100,000 population using Census denominators.
 
 - **Social Connectedness:**  
-  Meta’s *Social Connectedness Index (SCI)* (2020), quantifying relative probabilities of Facebook friendship ties between counties.
+  Meta’s *Social Connectedness Index (SCI)*, quantifying relative probabilities of Facebook friendship ties between counties.
 
 - **Sociodemographic and Economic Covariates:**  
   - Agency for Healthcare Research and Quality (AHRQ) community-level indicators (2010–2020).  
