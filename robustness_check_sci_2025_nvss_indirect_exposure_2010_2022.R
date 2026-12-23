@@ -38,6 +38,8 @@ library(fixest)
 
 #census_api_key("e6460566746931aed6c241abe8a6e2425aa9c699", install = TRUE)
 
+source("R/nvss_residence.R", local = TRUE)
+
 read_us_mortality_data <- function(file_path) {
   positions <- list(
     resident.status         = c(20, 20),
@@ -152,36 +154,6 @@ mort_2021 <- read_us_mortality_data("C:/Users/kusha/Desktop/Suide Ideation Data 
 mort_2022 <- read_us_mortality_data("C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/m_files/MULT2022_AllCnty/MULT2022US.AllCnty.txt")
 
 
-# 1. Define suicide ICD-10 codes
-suicide_codes <- c(sprintf("X%02d", 60:84), "Y87.0")
-
-# Keep each abbreviation paired with its Census code in both join directions.
-state_codes <- tigris::fips_codes %>%
-  dplyr::filter(state %in% c(datasets::state.abb, "DC")) %>%
-  dplyr::distinct(state_abbr = state, state_fips = state_code)
-stopifnot(nrow(state_codes) == 51L, !anyDuplicated(state_codes$state_abbr),
-          !anyDuplicated(state_codes$state_fips), all(grepl("^[0-9]{2}$", state_codes$state_fips)))
-
-# 3. Helper to summarise one year's data, accounting for state abbreviations
-summarise_suicides <- function(mort_df) {
-  mort_df %>%
-    filter(ucod.icd.10 %in% suicide_codes) %>%
-    # county.occurrence is a 3-digit string or integer ??? pad to 3 chars
-    mutate(
-      county_fips = sprintf("%03d", as.integer(county.occurrence)),
-      year        = data.year,
-      state_abbr  = state.occurrence   # already "PA", "NY", etc.
-    ) %>%
-    group_by(year, state_abbr, county_fips) %>%
-    summarise(total_deaths = n(), .groups = "drop") %>%
-    # bring in the 2-digit state FIPS
-    left_join(state_codes, by = "state_abbr") %>%
-    # assemble the 5-digit GEOID
-    mutate(GEOID = paste0(state_fips, county_fips)) %>%
-    select(year, state = state_abbr, state_fips, county_fips, GEOID, total_deaths)
-}
-
-# 2. Collect all annual data-frames into a named list:
 mort_list <- list(
   `2010` = mort_2010,
   `2011` = mort_2011,
@@ -366,9 +338,10 @@ additional_panel <- map_dfr(additional_years, function(y) {
 # --- 2. Combine and re-exclude if needed ---
 complete_suicide_panel_ref <- bind_rows(
   complete_suicide_panel_ref,
-  additional_panel
+  anti_join(additional_panel, complete_suicide_panel_ref, by = c("GEOID", "year"))
 ) %>%
   filter(!GEOID %in% exclude_geoids)
+stopifnot(!anyDuplicated(complete_suicide_panel_ref[c("GEOID", "year")]))
 
 # Check both reference joins after adding 2021-2022. Keep identifiers local.
 unmatched_county_years <- suicide_panel_all %>%
@@ -667,10 +640,9 @@ my_data_with_spatial_g <- suicide_mortality
 
 # ============================================================================
 #  R3.3 ADDITIONAL CONFOUNDERS
-#  COVID-19, drug overdose (substance-use proxy; occurrence-based, matching
-#  how this script builds the suicide outcome; EXCLUDES X60-X64), County
-#  Health Rankings mental-health measures + EXCESSIVE DRINKING (alcohol
-#  proxy, CHR v049), and RAND state firearm policies.
+#  Match the main analysis when varying the SCI release. Use COVID-19,
+#  resident overdose and alcohol mortality, poor mental health days and
+#  RAND state firearm policies.
 #  Continuous measures are z-scored; firearm flags stay 0/1.
 # ============================================================================
 zstd_narm <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
@@ -699,17 +671,9 @@ covid_full <- scaffold_conf %>%
   mutate(covid_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, covid_deaths_cum / ACS_TOT_POP_WT * 1e5, 0)) %>%
   select(GEOID, year, covid_deaths_per_100k)
 
-## (b) Drug-overdose deaths per 100k (occurrence-based, matches this script's
+## (b) Drug-overdose deaths per 100k (residence-based, matches this script's
 ##     suicide outcome; EXCLUDES X60-X64 which are already in that outcome) --
-overdose_codes <- c(sprintf("X%02d", 40:44), "X85", sprintf("Y%02d", 10:14))
-overdose_summary <- bind_rows(lapply(mort_list, function(mort_df) {
-  mort_df %>% filter(ucod.icd.10 %in% overdose_codes) %>%
-    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
-           year = as.integer(data.year), state_abbr = state.occurrence) %>%
-    group_by(year, state_abbr, county_fips) %>% summarise(overdose_deaths = n(), .groups = "drop") %>%
-    left_join(state_codes, by = "state_abbr") %>%
-    mutate(GEOID = paste0(state_fips, county_fips)) %>% select(year, GEOID, overdose_deaths)
-})) %>% mutate(GEOID = sprintf("%05d", as.integer(GEOID)))
+overdose_summary <- bind_rows(lapply(mort_list, summarise_overdoses))
 overdose_full <- scaffold_conf %>%
   left_join(overdose_summary, by = c("GEOID","year")) %>%
   mutate(overdose_deaths = replace_na(overdose_deaths, 0L)) %>%
@@ -717,14 +681,18 @@ overdose_full <- scaffold_conf %>%
   mutate(overdose_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, overdose_deaths / ACS_TOT_POP_WT * 1e5, 0)) %>%
   select(GEOID, year, overdose_deaths_per_100k)
 
-## (c) County Health Rankings: mental-health measures + EXCESSIVE DRINKING ---
-##     excessive drinking = CHR v049 (alcohol-availability proxy on the pathway
-##     alcohol control laws -> excessive drinking -> alcohol-related death)
+## Alcohol-related deaths per 100k by residence
+alcohol_summary <- bind_rows(lapply(mort_list, summarise_alcohol))
+alcohol_full <- scaffold_conf %>%
+  left_join(alcohol_summary, by = c("GEOID", "year")) %>%
+  mutate(alcohol_deaths = replace_na(alcohol_deaths, 0L)) %>%
+  left_join(pop_lookup, by = c("GEOID", "year")) %>%
+  mutate(alcohol_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, alcohol_deaths / ACS_TOT_POP_WT * 1e5, 0)) %>%
+  select(GEOID, year, alcohol_deaths_per_100k)
+
+## County Health Rankings
 dir.create(CHR_DIR, showWarnings = FALSE, recursive = TRUE)
-mh_patterns <- c(poor_mental_health_days  = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy",
-                 mental_health_providers  = "^v062_rawvalue$|mental.*health.*provider",
-                 frequent_mental_distress = "^v145_rawvalue$|frequent.*mental.*distress",
-                 excessive_drinking       = "^v049_rawvalue$|excessive.*drink")
+mh_patterns <- c(poor_mental_health_days = "^v042_rawvalue$|poor.*mental.*health.*day|mentally.*unhealthy")
 .b1 <- "https://www.countyhealthrankings.org/sites/default/files/"
 .b2 <- "https://www.countyhealthrankings.org/sites/default/files/media/document/"
 chr_urls <- c("2010"=paste0(.b1,"analytic_data2010.csv"),"2011"=paste0(.b1,"analytic_data2011.csv"),
@@ -794,14 +762,17 @@ my_data_with_spatial_g <- my_data_with_spatial_g %>%
   mutate(GEOID = sprintf("%05d", as.integer(GEOID)), year = as.integer(year)) %>%
   left_join(covid_full,     by = c("GEOID","year")) %>%
   left_join(overdose_full,  by = c("GEOID","year")) %>%
+  left_join(alcohol_full,   by = c("GEOID","year")) %>%
   left_join(chr_panel,      by = c("GEOID","year")) %>%
   left_join(firearm_policy, by = c("state","year")) %>%
   mutate(covid_deaths_per_100k    = replace_na(covid_deaths_per_100k, 0),
          overdose_deaths_per_100k = replace_na(overdose_deaths_per_100k, 0),
+         alcohol_deaths_per_100k  = replace_na(alcohol_deaths_per_100k, 0),
          across(any_of(c("fa_waiting_period","fa_cap","fa_min_age","fa_min_age_21")), ~ replace_na(.x, 0L)))
 my_data_with_spatial_g <- my_data_with_spatial_g %>% arrange(GEOID, year) %>% group_by(GEOID) %>%
   fill(any_of(names(mh_patterns)), .direction = "downup") %>% ungroup()
-.new_cont <- c("covid_deaths_per_100k","overdose_deaths_per_100k", names(mh_patterns))
+.new_cont <- c("covid_deaths_per_100k", "overdose_deaths_per_100k",
+               "alcohol_deaths_per_100k", names(mh_patterns))
 my_data_with_spatial_g[.new_cont] <- lapply(my_data_with_spatial_g[.new_cont], zstd_narm)
 my_data_with_spatial_g <- my_data_with_spatial_g %>%
   mutate(across(any_of(names(mh_patterns)), ~ replace_na(.x, 0)))
@@ -1350,7 +1321,7 @@ did_no_spill <- felm(
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
   + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + alcohol_deaths_per_100k + poor_mental_health_days
   + fa_waiting_period + fa_cap + fa_min_age_21
   | GEOID + year        # Fixed Effects
   | 0                    # No instrumental variables
@@ -1371,7 +1342,7 @@ did_spill_spatial <- felm(
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
   + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + alcohol_deaths_per_100k + poor_mental_health_days
   | GEOID + state_year | 0 | state, 
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$ACS_TOT_POP_WT
@@ -1389,7 +1360,7 @@ did_spill_social <- felm(
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
   + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + alcohol_deaths_per_100k + poor_mental_health_days
   | GEOID + state_year | 0 | state, 
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$ACS_TOT_POP_WT
@@ -1407,7 +1378,7 @@ did_spill_social_spatial <- felm(
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
   + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + alcohol_deaths_per_100k + poor_mental_health_days
   | GEOID + state_year | 0 |state ,
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$ACS_TOT_POP_WT
@@ -1584,10 +1555,8 @@ stargazer(
     "Political Affiliation",
     "COVID-19 deaths per 100k",
     "Drug-overdose deaths per 100k",
+    "Alcohol-related deaths per 100k",
     "Poor mental health days",
-    "Mental health providers",
-    "Frequent mental distress",
-    "Excessive drinking",
     "Firearm: waiting period",
     "Firearm: child-access prevention",
     "Firearm: minimum purchase age 21"
@@ -1598,7 +1567,7 @@ stargazer(
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"  # Save the output directly to a .tex file
+  out = "alternative_sci_erpo.tex"  # Save the output directly to a .tex file
 )
 
 ### social proximity and spatial proximity ####
@@ -1616,6 +1585,7 @@ df_0 <- df_0[,-c(1,2)] ## removing country country columns
 colnames(df_0)[1] <- "user_loc"
 colnames(df_0)[2] <- "fr_loc"
 df_1 <- df_0 %>%
+  mutate(user_loc = pad5(user_loc), fr_loc = pad5(fr_loc)) %>%
   filter(user_loc %in% social_df$fr_loc & fr_loc %in% social_df$fr_loc) %>%
   filter(!duplicated(paste0(pmax(user_loc, fr_loc), pmin(user_loc, fr_loc))))
 
@@ -1707,7 +1677,7 @@ proximity <- felm(
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS 
   + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + alcohol_deaths_per_100k + poor_mental_health_days
   + fa_waiting_period + fa_cap + fa_min_age_21
   | GEOID + year | 0 | state, 
   data = my_data_with_spatial_g,
@@ -1724,7 +1694,7 @@ socio_spatial_proximity <-  felm(
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS 
   + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + alcohol_deaths_per_100k + poor_mental_health_days
   + fa_waiting_period + fa_cap + fa_min_age_21
   | GEOID + year | 0 | state, 
   data = my_data_with_spatial_g,
@@ -1811,10 +1781,8 @@ stargazer(
     "Percent with less than high school education",
     "COVID-19 deaths per 100k",
     "Drug-overdose deaths per 100k",
+    "Alcohol-related deaths per 100k",
     "Poor mental health days",
-    "Mental health providers",
-    "Frequent mental distress",
-    "Excessive drinking",
     "Firearm: waiting period",
     "Firearm: child-access prevention",
     "Firearm: minimum purchase age 21"
@@ -1824,7 +1792,7 @@ stargazer(
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"
+  out = "alternative_sci_proximity.tex"
 )
 # ### event study code ####
 #   # 1) Inputs (from your workspace)
@@ -1992,7 +1960,7 @@ did_spill_social_spatial_robustness <- felm(
     ACS_PCT_ENGL_NOT_WELL + 
     ACS_PCT_UNEMPLOY + ACS_PCT_LT_HS + political_affiliation
   + covid_deaths_per_100k + overdose_deaths_per_100k
-  + poor_mental_health_days + mental_health_providers + frequent_mental_distress + excessive_drinking
+  + alcohol_deaths_per_100k + poor_mental_health_days
   | GEOID + state_year | 0 |state ,
   data = my_data_with_spatial_g,
   weights = my_data_with_spatial_g$ACS_TOT_POP_WT
@@ -2025,17 +1993,15 @@ stargazer(
     "Political Affiliation",
     "COVID-19 deaths per 100k",
     "Drug-overdose deaths per 100k",
-    "Poor mental health days",
-    "Mental health providers",
-    "Frequent mental distress",
-    "Excessive drinking"
+    "Alcohol-related deaths per 100k",
+    "Poor mental health days"
   ),  # Also removed the trailing comma after the closing parenthesis
   keep.stat = c("n", "rsq", "adj.rsq", "f"),
   no.space = TRUE,
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"  # Save the output directly to a .tex file
+  out = "alternative_sci_erpo_with_proximity.tex"  # Save the output directly to a .tex file
 )
 
 # Create confidence interval data for just the single model

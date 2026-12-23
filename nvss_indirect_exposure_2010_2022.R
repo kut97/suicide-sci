@@ -38,6 +38,10 @@ library(fixest)
 
 #census_api_key("e6460566746931aed6c241abe8a6e2425aa9c699", install = TRUE)
 
+source("R/nvss_residence.R", local = TRUE)
+
+main_residence <- NULL  # Invalidate any previous age-adjustment inputs before a new run.
+
 read_us_mortality_data <- function(file_path) {
   positions <- list(
     resident.status         = c(20, 20),
@@ -151,32 +155,6 @@ mort_2020 <- read_us_mortality_data("C:/Users/kusha/Desktop/Suide Ideation Data 
 mort_2021 <- read_us_mortality_data("C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/m_files/MULT2021.AllCnty/MULT2021US.AllCnty.txt")
 mort_2022 <- read_us_mortality_data("C:/Users/kusha/Desktop/Suide Ideation Data Request Form/suicide-ideation-social-networks/m_files/MULT2022_AllCnty/MULT2022US.AllCnty.txt")
 
-
-# 1. Define suicide ICD-10 codes
-suicide_codes <- c(sprintf("X%02d", 60:84), "Y87.0")
-
-# Keep each abbreviation paired with its Census code in both join directions.
-state_codes <- tigris::fips_codes %>%
-  dplyr::filter(state %in% c(datasets::state.abb, "DC")) %>%
-  dplyr::distinct(state_abbr = state, state_fips = state_code)
-stopifnot(nrow(state_codes) == 51L, !anyDuplicated(state_codes$state_abbr),
-          !anyDuplicated(state_codes$state_fips), all(grepl("^[0-9]{2}$", state_codes$state_fips)))
-
-# 3. Helper to summarise one year's data, accounting for state abbreviations
-summarise_suicides <- function(mort_df) {
-  mort_df %>%
-    filter(ucod.icd.10 %in% suicide_codes) %>%
-    mutate(
-      county_fips = sprintf("%03d", as.integer(county.occurrence)),
-      year        = data.year,
-      state_abbr  = state.occurrence
-    ) %>%
-    group_by(year, state_abbr, county_fips) %>%
-    summarise(total_deaths = n(), .groups = "drop") %>%
-    left_join(state_codes, by = "state_abbr") %>%
-    mutate(GEOID = paste0(state_fips, county_fips)) %>%
-    select(year, state = state_abbr, state_fips, county_fips, GEOID, total_deaths)
-}
 
 mort_list <- list(
   `2010` = mort_2010,
@@ -325,9 +303,10 @@ additional_panel <- map_dfr(additional_years, function(y) {
 
 complete_suicide_panel_ref <- bind_rows(
   complete_suicide_panel_ref,
-  additional_panel
+  anti_join(additional_panel, complete_suicide_panel_ref, by = c("GEOID", "year"))
 ) %>%
   filter(!GEOID %in% exclude_geoids)
+stopifnot(!anyDuplicated(complete_suicide_panel_ref[c("GEOID", "year")]))
 
 # Check both reference joins after adding 2021-2022. Keep identifiers local.
 unmatched_county_years <- suicide_panel_all %>%
@@ -621,15 +600,7 @@ covid_full <- scaffold_conf %>%
   select(GEOID, year, covid_deaths_per_100k)
 
 ## (b) Drug-overdose deaths per 100k (EXCLUDES X60-X64 = your suicide outcome)-
-overdose_codes <- c(sprintf("X%02d", 40:44), "X85", sprintf("Y%02d", 10:14))
-overdose_summary <- bind_rows(lapply(mort_list, function(mort_df) {
-  mort_df %>% filter(ucod.icd.10 %in% overdose_codes) %>%
-    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
-           year = as.integer(data.year), state_abbr = state.occurrence) %>%
-    group_by(year, state_abbr, county_fips) %>% summarise(overdose_deaths = n(), .groups = "drop") %>%
-    left_join(state_codes, by = "state_abbr") %>%
-    mutate(GEOID = paste0(state_fips, county_fips)) %>% select(year, GEOID, overdose_deaths)
-})) %>% mutate(GEOID = sprintf("%05d", as.integer(GEOID)))
+overdose_summary <- bind_rows(lapply(mort_list, summarise_overdoses))
 overdose_full <- scaffold_conf %>%
   left_join(overdose_summary, by = c("GEOID","year")) %>%
   mutate(overdose_deaths = replace_na(overdose_deaths, 0L)) %>%
@@ -677,59 +648,14 @@ read_chr_year <- function(f) {
 chr_panel <- map_dfr(list.files(CHR_DIR, pattern = "analytic_data\\d{4}\\.csv$", full.names = TRUE),
                      read_chr_year) %>% distinct(GEOID, year, .keep_all = TRUE)
 
-## (NEW) Alcohol-related deaths per 100k, computed directly from NVSS --------
-## NCHS standard "alcohol-induced deaths" definition. X65 (intentional
-## self-poisoning by alcohol) is DELIBERATELY EXCLUDED: it falls inside
-## suicide_codes (X60:X84), and including it would double-count deaths
-## already captured in the outcome variable -- the same reason overdose_codes
-## starts at X40, not X60. str_detect() with prefix matching is used because
-## several NCHS codes are only valid at the 4-character subcode level (e.g.
-## E24.4, not all of E24), while others (F10, K70) are valid as whole
-## 3-character chapters.
-alcohol_prefixes <- c(
-  "E244",   # Alcohol-induced pseudo-Cushing's syndrome
-  "F10",    # Mental/behavioural disorders due to alcohol use (whole chapter)
-  "G312",   # Degeneration of nervous system due to alcohol
-  "G621",   # Alcoholic polyneuropathy
-  "G721",   # Alcoholic myopathy
-  "I426",   # Alcoholic cardiomyopathy
-  "K292",   # Alcoholic gastritis
-  "K70",    # Alcoholic liver disease (whole chapter)
-  "K852",   # Alcohol-induced acute pancreatitis
-  "K860",   # Alcohol-induced chronic pancreatitis
-  "R780",   # Finding of alcohol in blood
-  "X45",    # Accidental poisoning by alcohol
-  "Y15"     # Poisoning by alcohol, undetermined intent
-  # X65 (intentional self-poisoning by alcohol) intentionally omitted --
-  # overlaps with suicide_codes (X60:X84).
-)
-alcohol_pattern <- paste0("^(", paste(alcohol_prefixes, collapse = "|"), ")")
-
-alcohol_summary <- bind_rows(lapply(mort_list, function(mort_df) {
-  mort_df %>%
-    filter(stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>%
-    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
-           year = as.integer(data.year), state_abbr = state.occurrence) %>%
-    group_by(year, state_abbr, county_fips) %>%
-    summarise(alcohol_deaths = n(), .groups = "drop") %>%
-    left_join(state_codes, by = "state_abbr") %>%
-    mutate(GEOID = paste0(state_fips, county_fips)) %>%
-    select(year, GEOID, alcohol_deaths)
-})) %>% mutate(GEOID = sprintf("%05d", as.integer(GEOID)))
-
+## Alcohol-related deaths per 100k by residence
+alcohol_summary <- bind_rows(lapply(mort_list, summarise_alcohol))
 alcohol_full <- scaffold_conf %>%
   left_join(alcohol_summary, by = c("GEOID", "year")) %>%
   mutate(alcohol_deaths = replace_na(alcohol_deaths, 0L)) %>%
   left_join(pop_lookup, by = c("GEOID", "year")) %>%
   mutate(alcohol_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, alcohol_deaths / ACS_TOT_POP_WT * 1e5, 0)) %>%
   select(GEOID, year, alcohol_deaths_per_100k)
-
-# Verify before trusting this: confirm no overlap with the suicide outcome.
-# This should return 0 rows.
-# bind_rows(mort_list) %>%
-#   filter(ucod.icd.10 %in% suicide_codes,
-#         stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>%
-#   nrow()
 
 ## (d) RAND firearm policies (state x year; binary in-force flags) -----------
 if (file.exists(RAND_XLSX)) {
@@ -1467,7 +1393,7 @@ stargazer(
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"
+  out = "main_erpo.tex"
 )
 
 ### social proximity and spatial proximity ####
@@ -1478,6 +1404,7 @@ social_df <- social_df[order(social_df$fr_loc), ]
 
 df_0 <- read_tsv("C:/Users/kusha/Desktop/opioid-sci/Data for Paper/SCI/county_county.tsv")
 df_1 <- df_0 %>%
+  mutate(user_loc = pad5(user_loc), fr_loc = pad5(fr_loc)) %>%
   filter(user_loc %in% social_df$fr_loc & fr_loc %in% social_df$fr_loc) %>%
   filter(!duplicated(paste0(pmax(user_loc, fr_loc), pmin(user_loc, fr_loc))))
 
@@ -1644,7 +1571,7 @@ stargazer(
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"
+  out = "main_proximity.tex"
 )
 
 #### mixed with social and spatial exposure -- UPDATED covariates
@@ -1697,7 +1624,7 @@ stargazer(
   omit.stat = "ser",
   omit.table.layout = "n",
   column.sep.width = "1pt",
-  out = "output_table.tex"
+  out = "main_erpo_with_proximity.tex"
 )
 
 ci_df <- tidy(did_spill_social_spatial_robustness, conf.int = TRUE) |>
@@ -1716,7 +1643,7 @@ ggplot(ci_df,
                       guide = "none") +
   scale_y_discrete(labels = c("socio-spatial" = "indirect social network exposure\n(controls for spatial exposure &\ndeath rates in social proximity)")) +
   labs(
-    x = "Change in focal-county suicide mortality (per 100,000)\nfor a 1-SD increase in socially proximal counties suicide rate",
+    x = "Change in focal-county suicide mortality (per 100,000)\nfor a 1-SD increase in ERPO social exposure",
     y = NULL
   ) +
   theme_classic(base_size = 12) +
@@ -1725,3 +1652,15 @@ ggplot(ci_df,
     axis.title.x = element_text(size = 13),
     axis.text.y  = element_text(size = 13)
   )
+
+# Keep the residence-based panel in memory for the age-adjusted analysis.
+# Reuse its county order, covariates, ACS weights and crude ERPO comparison.
+stopifnot(identical(as.character(nodes$fr_loc), as.character(unique_counties$GEOID)))
+main_residence <- list(
+  panel = as_tibble(my_data_with_spatial_g) %>% select(-any_of("geometry")),
+  by_age = map_dfr(mort_list, function(d) {
+    resident_suicides(d) %>% count(year, GEOID, age.recode.27, name = "deaths")
+  }),
+  ids = as.character(nodes$fr_loc), W = W, A = A,
+  crude_erpo = tidy(did_spill_social_spatial_robustness, conf.int = TRUE)
+)

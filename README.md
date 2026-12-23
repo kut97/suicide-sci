@@ -4,7 +4,7 @@
 This repository integrates multiple county-level datasets:
 
 - **Mortality Data:**  
-  National Vital Statistics System (NVSS) Multiple Cause of Death files (2010–2022), restricted to suicide deaths identified using ICD-10 codes: **X60–X84, Y87.0**. Deaths were aggregated annually and standardized per 100,000 population using Census denominators.
+  The 2010-2022 NVSS analyses assign suicide deaths (underlying cause X60-X84 or Y87.0) to the deceased's county of residence. Rates are per 100,000 residents.
 
 - **Social Connectedness:**  
   Meta’s *Social Connectedness Index (SCI)*, quantifying relative probabilities of Facebook friendship ties between counties.
@@ -36,7 +36,7 @@ w_{ij} = [n_j × SCI_{ij}] / Σ_{k ≠ i} [n_k × SCI_{ik}]
 ```
 
 - `y_{jt}`: suicide mortality rate in county *j* at time *t*
-- `n_j`: population of county *j*
+- `n_j`: mean population of county *j* across study years
 - `SCI_{ij}`: Social Connectedness Index between counties *i* and *j*
 
 ---
@@ -124,20 +124,32 @@ where:
 
 ---
 
-## 5. Decision Criteria
-- **Statistical significance threshold:** \(p < 0.05\).  
-- Results are reported with cluster-robust standard errors at the state level.  
+## 5. Geography, weighting and inference
 
----
+`R/nvss_residence.R` uses residence state and county for suicides and for NVSS overdose and alcohol mortality controls. It keeps US residents in the 50 states and DC, including people who died outside their home county or state (resident status 1, 2 or 3). It excludes foreign residents and warns about unusable domestic residence codes. Review these warnings and `unmatched_county_years` before interpreting any estimates. There is no fallback to place of death.
 
-## 6. Repository Structure
-- **`nvss_indirect_exposure_2010_2022.R`**  
-  Contains implementation of the regression models testing main hypotheses (equation 3, equation 8).  
+| Analysis | Weight for each county-year | Standard errors |
+| --- | --- | --- |
+| Main, alternative SCI and age-adjusted fixed-effects regressions | Annual ACS population (`ACS_TOT_POP_WT`) | Clustered by state |
+| Subgroup regressions | Corresponding subgroup population | Clustered by state |
+| Matched fixed-effects comparisons | Annual ACS population and equal weights, separately | Clustered by state |
+| Spatial-error comparisons | Annual ACS population and equal weights, separately | Model-based |
 
-- **`sensitivity_analysis_with_age_adjusted_suicide_.R`**  
-  Implements robustness checks using **age-adjusted suicide mortality** as the dependent variable (Supplementary Section).  
+The SCI and distance matrices determine exposures. A separate row-standardized nearest-neighbor matrix determines the spatial error process. For each of 5, 6, 8 and 10 neighbors, `R/weighted_sem.R` fits a Gaussian spatial-error model with county and year fixed effects. The filtered innovations have variance inversely proportional to the observation weight. The two profile likelihood fits use the same balanced sample and controls as the matched regressions. Both use likelihood-based standard errors. The original unweighted `splm::spml` within estimator is a separate sensitivity check. The significance threshold is 0.05.
 
-- **`population_estimate_by_age_group_2010_2022.R`**  
-  Data pipeline for generating age-group-specific population estimates for denominator alignment.  
+## 6. Regenerating the 2010-2022 analysis
 
+Run from the repository root in the approved data environment after configuring local file paths. Rebuild the panels, exposures, regressions, tables and figures from the original inputs. Earlier outputs may use different geography or weights.
 
+1. Run `nvss_indirect_exposure_2010_2022.R` for the main estimates. Keep `main_residence` in memory for the next step.
+2. In that session run `populaiton_estimate_by_age_group_2010_2022.R` to build `pop_all`, then `sensitivity_analysis_with_age_adjusted_suicide_rates.R`. A fresh session runs the main script first and reads a prepared `age_group_population.csv` if `pop_all` is absent. The script reconciles resident counts before excluding unknown ages, uses CDC age-specific denominators and the [2000 US standard population](https://seer.cancer.gov/stdpopulations/stdpop.19ages.html) in 18 bands, and recomputes both mortality exposures using the main matrices. Resolve missing denominators before fitting the models.
+3. In clean sessions, rerun `cohorot_analysis_and_added_covarites_pipeline.R`, `robustness_check_sci_2025_nvss_indirect_exposure_2010_2022.R` and `spatial_panel_model_with_updated_covariates.R`. For the spatial comparison, check the matched sample size and the model and weighting columns in the coefficient files.
+
+Run the synthetic checks without mortality files using R with dplyr, tidyr, purrr, tigris, Matrix and spdep installed.
+
+```sh
+Rscript --vanilla tests/state_fips.R
+Rscript --vanilla tests/age_standardization.R
+Rscript --vanilla tests/model_consistency.R
+Rscript --vanilla tests/weighted_sem.R
+```

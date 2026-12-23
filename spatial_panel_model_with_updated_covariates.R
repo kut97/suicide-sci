@@ -1,21 +1,12 @@
 # =============================================================================
 #  "Socio-Spatial Patterns of Suicide Mortality in the United States"
 #
-#  Pipeline (single file, top to bottom):
-#    Sec 1-6  Data build + UPDATED CONFOUNDERS (R3.3): suicide mortality,
-#             SDOH/ACS, geometry, COVID-19, drug-overdose (substance-use proxy),
-#             County Health Rankings mental-health measures + EXCESSIVE DRINKING
-#             (alcohol-availability proxy, CHR v049), RAND firearm laws.
-#    Sec 7    Social (SCI) and spatial (1/d) weights -> s_{-i}, d_{-i}
-#    Sec 8    ERPO exposures: ERPO_exposure (SCI, out-of-state), InvDist_exposure
-#             (inverse-distance, out-of-state), w_i_state, D_it
-#    Sec 9    Political affiliation (optional; merged if files present)
-#    Sec 10   ANALYSIS 1 — PANEL spatial error model (kNN SEM-FE, splm::spml)
-#             + kNN-k robustness (k in 6,8,10)               -> 01_spatial_error_model/
-#    Sec 11   ANALYSIS 2 — Updated-covariate regressions     -> 02_updated_covariates/
-#
-#  Spatial error model is the PANEL two-way-FE SEM (county + year FE, kNN error
-#  process). 
+#  Run from the repository root.
+#    Sec 1-5  Residence-based mortality, covariates and geometry
+#    Sec 6-8  Social and spatial proximity, ERPO and political affiliation
+#    Sec 9    Population and equal weights, with and without spatial errors
+#             (k = 5, 6, 8, 10) -> 01_spatial_error_model/
+#    Sec 10   Updated-covariate regressions -> 02_updated_covariates/
 #
 # =============================================================================
 
@@ -61,6 +52,9 @@ op_resp <- function(f) file.path(dir_resp, f)
 #  1. SUICIDE MORTALITY  (NVSS Multiple Cause-of-Death, 2010-2022)
 # =============================================================================
 log_msg("Section 1: reading mortality files ...")
+source("R/nvss_residence.R", local = TRUE)
+source("R/weighted_sem.R", local = TRUE)
+
 read_us_mortality_data <- function(file_path) {
   positions <- list(
     resident.status=c(20,20), state.occurrence=c(21,22), county.occurrence=c(23,25),
@@ -95,24 +89,6 @@ mort_list <- list(
   `2021`=read_us_mortality_data(mfile("MULT2021.AllCnty/MULT2021US.AllCnty.txt")),
   `2022`=read_us_mortality_data(mfile("MULT2022_AllCnty/MULT2022US.AllCnty.txt")))
 
-suicide_codes <- c(sprintf("X%02d", 60:84), "Y87.0")
-
-# Keep each abbreviation paired with its Census code in both join directions.
-state_codes <- tigris::fips_codes %>%
-  dplyr::filter(state %in% c(datasets::state.abb, "DC")) %>%
-  dplyr::distinct(state_abbr = state, state_fips = state_code)
-stopifnot(nrow(state_codes) == 51L, !anyDuplicated(state_codes$state_abbr),
-          !anyDuplicated(state_codes$state_fips), all(grepl("^[0-9]{2}$", state_codes$state_fips)))
-
-summarise_suicides <- function(mort_df) {
-  mort_df %>% filter(ucod.icd.10 %in% suicide_codes) %>%
-    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
-           year = data.year, state_abbr = state.occurrence) %>%
-    group_by(year, state_abbr, county_fips) %>% summarise(total_deaths = n(), .groups="drop") %>%
-    left_join(state_codes, by = "state_abbr") %>%
-    mutate(GEOID = paste0(state_fips, county_fips)) %>%
-    select(year, state = state_abbr, state_fips, county_fips, GEOID, total_deaths)
-}
 suicide_panel_all <- bind_rows(lapply(mort_list, summarise_suicides), .id="year_list") %>%
   mutate(year = as.integer(year)) %>%
   select(year, state, state_fips, county_fips, GEOID, total_deaths) %>% arrange(year, GEOID)
@@ -149,8 +125,12 @@ additional_panel <- map_dfr(c(2021L,2022L), function(y) {
     mutate(total_deaths = replace_na(total_deaths, 0)) %>%
     select(year, state, state_fips, county_fips, GEOID, total_deaths)
 })
-complete_suicide_panel_ref <- bind_rows(complete_suicide_panel_ref, additional_panel) %>%
+complete_suicide_panel_ref <- bind_rows(
+  complete_suicide_panel_ref,
+  anti_join(additional_panel, complete_suicide_panel_ref, by = c("GEOID", "year"))
+) %>%
   filter(!GEOID %in% exclude_geoids)
+stopifnot(!anyDuplicated(complete_suicide_panel_ref[c("GEOID", "year")]))
 
 # Check both reference joins after adding 2021-2022. Keep identifiers local.
 unmatched_county_years <- suicide_panel_all %>%
@@ -283,15 +263,6 @@ covid_full <- scaffold %>% left_join(covid_panel, by = c("GEOID","year")) %>%
   select(GEOID, year, covid_deaths_per_100k)
 
 ## 4b. Drug-overdose deaths per 100k (EXCLUDES X60-X64 = suicide outcome) -----
-overdose_codes <- c(sprintf("X%02d", 40:44), "X85", sprintf("Y%02d", 10:14))
-summarise_overdoses <- function(mort_df) {
-  mort_df %>% filter(ucod.icd.10 %in% overdose_codes) %>%
-    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
-           year = data.year, state_abbr = state.occurrence) %>%
-    group_by(year, state_abbr, county_fips) %>% summarise(overdose_deaths = n(), .groups = "drop") %>%
-    left_join(state_codes, by = "state_abbr") %>%
-    mutate(GEOID = paste0(state_fips, county_fips)) %>% select(year, GEOID, overdose_deaths)
-}
 overdose_raw <- bind_rows(lapply(mort_list, summarise_overdoses), .id = "year_list") %>%
   mutate(year = as.integer(year)) %>% select(year, GEOID, overdose_deaths)
 overdose_full <- scaffold %>% left_join(overdose_raw, by = c("GEOID","year")) %>%
@@ -303,20 +274,9 @@ overdose_full <- scaffold %>% left_join(overdose_raw, by = c("GEOID","year")) %>
 ## 4b2. Alcohol-related deaths per 100k (NVSS, NCHS "alcohol-induced" def.) ---
 ##     Computed directly from the mortality files, like the suicide outcome.
 ##     X65 (intentional self-poisoning by alcohol) is DELIBERATELY EXCLUDED: it
-##     falls inside suicide_codes (X60:X84), so including it would double-count
+##     falls inside the suicide outcome (X60-X84), so including it would double-count
 ##     deaths already in the outcome -- same reason overdose_codes starts at X40.
-##     Occurrence-based, matching this script's suicide-outcome convention.
-alcohol_prefixes <- c("E244","F10","G312","G621","G721","I426","K292","K70",
-                      "K852","K860","R780","X45","Y15")  # X65 omitted (overlaps suicide)
-alcohol_pattern <- paste0("^(", paste(alcohol_prefixes, collapse = "|"), ")")
-summarise_alcohol <- function(mort_df) {
-  mort_df %>% filter(stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>%
-    mutate(county_fips = sprintf("%03d", as.integer(county.occurrence)),
-           year = data.year, state_abbr = state.occurrence) %>%
-    group_by(year, state_abbr, county_fips) %>% summarise(alcohol_deaths = n(), .groups = "drop") %>%
-    left_join(state_codes, by = "state_abbr") %>%
-    mutate(GEOID = paste0(state_fips, county_fips)) %>% select(year, GEOID, alcohol_deaths)
-}
+##     Residence-based, matching this script's suicide-outcome convention.
 alcohol_raw <- bind_rows(lapply(mort_list, summarise_alcohol), .id = "year_list") %>%
   mutate(year = as.integer(year)) %>% select(year, GEOID, alcohol_deaths)
 alcohol_full <- scaffold %>% left_join(alcohol_raw, by = c("GEOID","year")) %>%
@@ -324,11 +284,6 @@ alcohol_full <- scaffold %>% left_join(alcohol_raw, by = c("GEOID","year")) %>%
   left_join(pop_lookup, by = c("GEOID","year")) %>%
   mutate(alcohol_deaths_per_100k = if_else(ACS_TOT_POP_WT > 0, alcohol_deaths/ACS_TOT_POP_WT*1e5, 0)) %>%
   select(GEOID, year, alcohol_deaths_per_100k)
-# Verify (should return 0): no overlap with the suicide outcome.
-# bind_rows(lapply(mort_list, function(df) df %>% select(ucod.icd.10))) %>%
-#   filter(ucod.icd.10 %in% suicide_codes,
-#         stringr::str_detect(ucod.icd.10, alcohol_pattern)) %>% nrow()
-
 ## 4c. County Health Rankings -- poor_mental_health_days ONLY -----------------
 ##     mental_health_providers, frequent_mental_distress, and excessive_drinking
 ##     removed (too much missing/unstable data across 2010-2022; see diagnostics).
@@ -572,178 +527,110 @@ W_pop <- my_data_with_spatial_g$ACS_TOT_POP_WT
 log_msg(sprintf("covs_h1 (%d): %s", length(covs_h1), paste(covs_h1, collapse=", ")))
 
 # =============================================================================
-#  9. ANALYSIS 1 (R3.4a) — PANEL SPATIAL ERROR MODEL  (splm::spml, SEM-FE)
-#     Two-way (county + year) fixed effects + a spatial ERROR process, fit on
-#     the full balanced panel (NOT per-year cross-sections). Error process is a
-#     k-nearest-neighbour contiguity matrix; s_{-i}/d_{-i} stay as regressors.
-#     Saves summaries + coefficient CSVs; plots betas for s_{-it} and d_{-it}.
+#  9. Compare observation weights and error models on one balanced sample.
+#  The spatial matrix links counties. Population weights apply to county-years.
 # =============================================================================
-log_msg("ANALYSIS 1: panel spatial error model (kNN SEM-FE) ...")
-KNN_K <- 5      # neighbours for the kNN contiguity error process
-
-## ---- 1. Balanced, complete-case estimation sample ---------------------------
+KNN_K <- 5L
+K_GRID <- c(6L, 8L, 10L)
 model_vars <- c("death_rates_per_100_k", "s_minus_i_z", "d_minus_i_z", covs_h1)
-yrs_all <- sort(unique(my_data_with_spatial_g$year)); T_all <- length(yrs_all)
-cc  <- my_data_with_spatial_g[stats::complete.cases(my_data_with_spatial_g[, model_vars]), ]
+yrs_all <- sort(unique(my_data_with_spatial_g$year))
+T_all <- length(yrs_all)
+stopifnot(!anyDuplicated(my_data_with_spatial_g[c("GEOID", "year")]))
+cc <- my_data_with_spatial_g %>%
+  dplyr::filter(!is.na(state), is.finite(ACS_TOT_POP_WT), ACS_TOT_POP_WT > 0,
+                if_all(all_of(model_vars), is.finite))
 bal <- cc %>% dplyr::count(GEOID) %>% dplyr::filter(n == T_all) %>% dplyr::pull(GEOID)
 
 cty_poly <- tigris::counties(cb = TRUE, year = 2021, class = "sf") %>%
   dplyr::mutate(GEOID = sprintf("%05d", as.integer(GEOID))) %>% sf::st_transform(5070)
-
 keep <- sort(Reduce(intersect, list(bal, ord, cty_poly$GEOID)))
-poly <- cty_poly[match(keep, cty_poly$GEOID), ]; stopifnot(identical(poly$GEOID, keep))
-
-pdat <- my_data_with_spatial_g %>% dplyr::filter(GEOID %in% keep) %>%
+poly <- cty_poly[match(keep, cty_poly$GEOID), ]
+pdat <- cc %>% dplyr::filter(GEOID %in% keep) %>%
   dplyr::arrange(GEOID, year) %>% as.data.frame()
-stopifnot(nrow(pdat) == length(keep) * T_all)      # must be balanced
-fm <- as.formula(paste("death_rates_per_100_k ~ s_minus_i_z + d_minus_i_z +",
-                       paste(covs_h1, collapse = " + ")))
+stopifnot(identical(poly$GEOID, keep), identical(unique(pdat$GEOID), keep),
+          length(keep) > max(K_GRID), nrow(pdat) == length(keep) * T_all)
+ctr <- sf::st_coordinates(sf::st_centroid(sf::st_geometry(poly)))
+log_msg(sprintf("Matched sample: %d counties, %d years, %d observations.",
+                length(keep), T_all, nrow(pdat)))
 
-## ---- 2. Row-normalized kNN error-process listw on `keep` --------------------
-nb <- spdep::knn2nb(spdep::knearneigh(sf::st_coordinates(sf::st_centroid(sf::st_geometry(poly))), k = KNN_K))
-lw_knn <- spdep::nb2listw(nb, style = "W", zero.policy = TRUE)
-
-## ---- 3. OLS-FE baseline on the SAME sample (state-clustered, for SE compare)-
-ols_fe <- felm(as.formula(paste("death_rates_per_100_k ~ s_minus_i_z + d_minus_i_z +",
-                                paste(covs_h1, collapse = " + "), "| GEOID + year | 0 | state")),
-               data = pdat)
-
-## ---- 4. Fit the PANEL SEM-FE (two-way within + spatial error 'b') -----------
-log_msg(sprintf("  fitting spml (kNN, k = %d) ...", KNN_K))
-sem_fit <- tryCatch(
-  spml(fm, data = pdat, index = c("GEOID","year"), listw = lw_knn,
-       model = "within", effect = "twoways", spatial.error = "b", lag = FALSE),
-  error = function(e) { message("  spml failed: ", conditionMessage(e)); NULL })
-
-if (!is.null(sem_fit)) {
-  sink(op_sem("sem_fe_kNN_summary.txt"))
-  cat(sprintf("===== PANEL SEM-FE (kNN, k = %d) — two-way within, spatial.error = 'b' =====\n", KNN_K))
-  print(summary(sem_fit))
-  cat("\n--- spatial error parameter (rho) ---\n")
-  print(tryCatch(summary(sem_fit)$ErrCompTable, error = function(e) sem_fit$errcomp))
-  sink()
-  ct_sem <- as.data.frame(summary(sem_fit)$CoefTable); ct_sem$term <- rownames(ct_sem)
-  write.csv(ct_sem, op_sem("sem_fe_kNN_coefficients.csv"), row.names = FALSE)
-  saveRDS(sem_fit, op_sem("sem_fe_kNN_model.rds"))
+# Both OLS baselines include the spatial model's controls, including
+# political affiliation when supplied. Use state-clustered standard errors.
+rhs_sem <- paste(c("s_minus_i_z", "d_minus_i_z", covs_h1), collapse = " + ")
+fm <- as.formula(paste("death_rates_per_100_k ~", rhs_sem))
+fm_fe <- as.formula(paste("death_rates_per_100_k ~", rhs_sem, "| GEOID + year | 0 | state"))
+ols_pop <- lfe::felm(fm_fe, data = pdat, weights = pdat$ACS_TOT_POP_WT)
+ols_equal <- lfe::felm(fm_fe, data = pdat)
+stopifnot(nobs(ols_pop) == nrow(pdat), nobs(ols_equal) == nrow(pdat))
+fe_rows <- function(fit, weighting) {
+  ct <- summary(fit)$coefficients
+  data.frame(model = "OLS-FE", weighting, term = rownames(ct), estimate = ct[, 1],
+             se = ct[, "Cluster s.e."], p = ct[, 4], k = NA_integer_)
 }
+ols_table <- bind_rows(fe_rows(ols_pop, "Population"), fe_rows(ols_equal, "Equal"))
 
-## ---- 5. Combined coefficient table + plot for s_{-it} and d_{-it} -----------
-grab <- function(M, term, ci) if (term %in% rownames(M)) M[term, ci] else NA_real_
-coef_rows <- list()
-for (tm in c("s_minus_i_z","d_minus_i_z"))
-  coef_rows[[paste0("OLS_",tm)]] <- data.frame(
-    model = "OLS-FE (state-clustered)", term = tm,
-    estimate = coef(ols_fe)[tm], se = summary(ols_fe)$coefficients[tm, "Cluster s.e."])
-if (!is.null(sem_fit)) {
-  ctm <- as.matrix(summary(sem_fit)$CoefTable); rownames(ctm) <- trimws(rownames(ctm))
-  for (tm in c("s_minus_i_z","d_minus_i_z"))
-    coef_rows[[paste0("SEM_",tm)]] <- data.frame(
-      model = "Panel SEM-FE (kNN error)", term = tm,
-      estimate = grab(ctm, tm, 1), se = grab(ctm, tm, 2))
+# Apply population weights to the spatially filtered innovations. Fit the
+# nested equal-weight version with the same likelihood to isolate weighting.
+# Keep splm's original unweighted within estimator as an independent comparison.
+sem_rows <- list()
+for (k in c(KNN_K, K_GRID)) {
+  log_msg(sprintf("Fitting spatial-error models with k = %d", k))
+  nb <- spdep::knn2nb(spdep::knearneigh(ctr, k = k), row.names = keep)
+  lw <- spdep::nb2listw(nb, style = "W")
+  weighted <- fit_weighted_sem(fm, pdat, lw, pdat$ACS_TOT_POP_WT)
+  equal <- fit_weighted_sem(fm, pdat, lw, rep(1, nrow(pdat)))
+  original <- splm::spml(fm, data = pdat, index = c("GEOID", "year"), listw = lw,
+                          model = "within", effect = "twoways", spatial.error = "b", lag = FALSE)
+  ct <- summary(original)$CoefTable
+  original_rows <- data.frame(term = trimws(rownames(ct)), estimate = ct[, 1],
+                              se = ct[, 2], p = ct[, 4])
+  stopifnot(all(c("s_minus_i_z", "d_minus_i_z", "rho") %in% original_rows$term))
+  sem_rows[[as.character(k)]] <- bind_rows(
+    mutate(weighted, model = "SEM-FE", weighting = "Population"),
+    mutate(equal, model = "SEM-FE", weighting = "Equal"),
+    mutate(original_rows, model = "SEM-FE (splm)", weighting = "Equal")
+  ) %>% mutate(k = .env$k)
+  saveRDS(original, op_sem(sprintf("sem_fe_kNN_k%d_unweighted_splm.rds", k)))
+  capture.output(print(summary(original)),
+                 file = op_sem(sprintf("sem_fe_kNN_k%d_unweighted_splm.txt", k)))
 }
-coef_df <- dplyr::bind_rows(coef_rows) %>%
-  mutate(conf.low = estimate - 1.96*se, conf.high = estimate + 1.96*se,
-         term = recode(term, s_minus_i_z = "Social proximity  s_{-it}",
-                       d_minus_i_z = "Spatial proximity  d_{-it}"),
-         model = factor(model, levels = c("OLS-FE (state-clustered)",
-                                          "Panel SEM-FE (kNN error)")))
-write.csv(coef_df, op_sem("sem_fe_coefficients_combined.csv"), row.names = FALSE)
+sem_table <- bind_rows(sem_rows)
+effects <- bind_rows(ols_table, sem_table) %>%
+  mutate(n_obs = nrow(pdat), geography = "Residence",
+         uncertainty = if_else(model == "OLS-FE", "State-clustered", "Model-based ML"),
+         conf.low = estimate - 1.96 * se, conf.high = estimate + 1.96 * se)
+write.csv(effects, op_sem("sem_fe_all_models.csv"), row.names = FALSE)
+write.csv(filter(effects, k == KNN_K), op_sem("sem_fe_kNN_coefficients.csv"), row.names = FALSE)
 
-p_coef <- ggplot(coef_df, aes(estimate, model, colour = model)) +
-  geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.5) +
-  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0, linewidth = 0.9) +
-  geom_point(size = 3) +
-  facet_wrap(~ term, scales = "free_x") +
-  scale_colour_viridis_d(option = "D", end = 0.9, guide = "none") +
-  labs(x = "Coefficient (deaths per 100k, per 1 SD)  with 95% CI", y = NULL,
-       title = "Panel SEM-FE: social and spatial proximity under a kNN error process") +
-  theme_classic(base_size = 12) +
-  theme(panel.grid.major.y = element_line(colour = "grey90"))
-ggsave(op_sem("sem_fe_coefficient_plot.pdf"), p_coef, width = 11, height = 4.5)
-print(coef_df); log_msg(sprintf("  panel SEM-FE done. N=%d counties, T=%d, obs=%d", length(keep), T_all, nrow(pdat)))
-
-# =============================================================================
-#  9b. PANEL SEM-FE robustness over the kNN parameter k in {6, 8, 10}
-#     Same panel two-way-FE SEM, varying the number of neighbours in the error
-#     process. Reports s_{-it}, d_{-it} and rho per k; saves tables + plot.
-#     Reuses pdat, poly (GEOID-sorted), fm from Section 9.
-# =============================================================================
-log_msg("ANALYSIS 1b: kNN error-process robustness over k ...")
-K_GRID <- c(6, 8, 10)
-ctr    <- sf::st_coordinates(sf::st_centroid(sf::st_geometry(poly)))   # poly is GEOID-sorted
-
-knn_rows <- list(); knn_fits <- list()
-for (k in K_GRID) {
-  log_msg(sprintf("  kNN-SEM-FE: k = %d ...", k))
-  lw_k <- spdep::nb2listw(spdep::knn2nb(spdep::knearneigh(ctr, k = k)),
-                          style = "W", zero.policy = TRUE)
-  fit <- tryCatch(
-    spml(fm, data = pdat, index = c("GEOID","year"), listw = lw_k,
-         model = "within", effect = "twoways", spatial.error = "b", lag = FALSE),
-    error = function(e) { message("  spml failed (k=", k, "): ", conditionMessage(e)); NULL })
-  if (is.null(fit)) next
-  knn_fits[[paste0("k", k)]] <- fit
-  
-  sink(op_sem(sprintf("sem_fe_kNN_k%d_summary.txt", k)))
-  cat(sprintf("===== kNN-SEM-FE (k = %d) — two-way within, spatial.error='b' =====\n", k))
-  print(summary(fit)); sink()
-  
-  sm <- summary(fit); ct <- sm$CoefTable
-  if (is.null(ct) || is.null(dim(ct)) || nrow(ct) == 0) {
-    message("  empty CoefTable (k=", k, ") — skipping"); next
-  }
-  ct <- as.matrix(ct); rownames(ct) <- trimws(rownames(ct))
-  # rho is row "rho" of CoefTable on this build; cols are est/se/t/p (1/2/3/4)
-  rho_est <- if ("rho" %in% rownames(ct)) ct["rho", 1] else NA_real_
-  rho_p   <- if ("rho" %in% rownames(ct)) ct["rho", 4] else NA_real_
-  for (tm in c("s_minus_i_z","d_minus_i_z")) {
-    if (!tm %in% rownames(ct)) { message("  term not found (k=", k, "): ", tm); next }
-    knn_rows[[paste0("k",k,"_",tm)]] <- data.frame(
-      k = k, term = tm,
-      estimate = ct[tm, 1], se = ct[tm, 2], p = ct[tm, 4],
-      rho = rho_est, rho_p = rho_p)
-  }
-}
-saveRDS(knn_fits, op_sem("sem_fe_kNN_models.rds"))
-
-## ---- summary tables ---------------------------------------------------------
-knn_tab <- dplyr::bind_rows(knn_rows) %>%
-  mutate(conf.low = estimate - 1.96*se, conf.high = estimate + 1.96*se,
-         stars = as.character(cut(p, c(-Inf,.01,.05,.1,Inf), labels = c("***","**","*",""))),
-         cell  = sprintf("%.3f%s (%.3f)", estimate, stars, se),
-         label = recode(term, s_minus_i_z = "Social proximity  s_{-it}",
-                        d_minus_i_z = "Spatial proximity  d_{-it}"))
+# Keep the estimator, observation weighting and k in the exports and plots.
+coef_df <- effects %>%
+  filter(term %in% c("s_minus_i_z", "d_minus_i_z")) %>%
+  mutate(label = if_else(term == "s_minus_i_z", "Social proximity", "Spatial proximity"),
+         series = paste(model, weighting, sep = " / "))
+primary <- filter(coef_df, is.na(k) | k == KNN_K)
+write.csv(primary, op_sem("sem_fe_coefficients_combined.csv"), row.names = FALSE)
+knn_tab <- effects %>% filter(k %in% K_GRID, term %in% c("s_minus_i_z", "d_minus_i_z", "rho"))
 write.csv(knn_tab, op_sem("sem_fe_kNN_robustness_table.csv"), row.names = FALSE)
-
-# wide layout: rows = coefficient (+ rho), cols = k
-wide <- knn_tab %>% select(label, k, cell) %>%
+wide <- knn_tab %>%
+  mutate(cell = sprintf("%.3f (%.3f)", estimate, se)) %>%
+  select(model, weighting, term, k, cell) %>%
   tidyr::pivot_wider(names_from = k, values_from = cell, names_prefix = "k = ")
-if (any(!is.na(knn_tab$rho))) {
-  rho_line <- knn_tab %>% distinct(k, rho, rho_p) %>%
-    mutate(cell = sprintf("%.3f%s", rho,
-                          ifelse(rho_p<.01,"***",ifelse(rho_p<.05,"**",ifelse(rho_p<.1,"*",""))))) %>%
-    select(k, cell) %>%
-    tidyr::pivot_wider(names_from = k, values_from = cell, names_prefix = "k = ") %>%
-    mutate(label = "Spatial error rho", .before = 1)
-  wide <- dplyr::bind_rows(wide, rho_line)
-}
 write.csv(wide, op_sem("sem_fe_kNN_robustness_table_wide.csv"), row.names = FALSE)
-print(wide)
 
-## ---- coefficient plot -------------------------------------------------------
-p_knn <- ggplot(knn_tab, aes(estimate, factor(k), colour = factor(k))) +
-  geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.5) +
-  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0, linewidth = 0.9) +
-  geom_point(size = 3) +
-  facet_wrap(~ label, scales = "free_x") +
-  scale_colour_viridis_d(option = "D", end = 0.85, name = "k (neighbours)") +
-  labs(x = "Coefficient (deaths per 100k, per 1 SD) with 95% CI",
-       y = "k nearest neighbours",
-       title = "Panel SEM-FE robustness: social and spatial proximity across k") +
-  theme_classic(base_size = 12) +
-  theme(panel.grid.major.y = element_line(colour = "grey90"))
-ggsave(op_sem("sem_fe_kNN_coefficient_plot.pdf"), p_knn, width = 11, height = 4.5)
-log_msg("kNN robustness over k done.")
+plot_comparison <- function(df, panel_var) {
+  ggplot(df, aes(estimate, series, colour = weighting)) +
+    geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.5) +
+    geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0, linewidth = 0.8) +
+    geom_point(size = 2.5) + facet_grid(panel_var, scales = "free_x") +
+    scale_colour_viridis_d(option = "D", end = 0.7, guide = "none") +
+    labs(x = "Deaths per 100,000 residents per 1 SD of exposure (95% CI)", y = NULL) +
+    theme_classic(base_size = 11)
+}
+p_coef <- plot_comparison(primary, . ~ label) +
+  labs(title = "Matched fixed-effects estimates with and without spatial errors (k = 5)")
+p_knn <- plot_comparison(filter(coef_df, k %in% K_GRID), k ~ label) +
+  labs(title = "Spatial-error estimates by number of nearest neighbors")
+ggsave(op_sem("sem_fe_coefficient_plot.pdf"), p_coef, width = 11, height = 4.5)
+ggsave(op_sem("sem_fe_kNN_coefficient_plot.pdf"), p_knn, width = 11, height = 6.5)
 
 # =============================================================================
 #  10. ANALYSIS 2 (R3.3) — UPDATED-COVARIATE REGRESSIONS

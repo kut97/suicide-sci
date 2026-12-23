@@ -32,22 +32,24 @@ expected <- bind_rows(
 # Give every county a different count, so even valid-to-valid swaps fail.
 records <- expected %>%
   uncount(total_deaths) %>%
-  transmute(state.occurrence = state, county.occurrence = county,
-            data.year = 2020L, ucod.icd.10 = "X70")
+  transmute(state.residence = state, county.residence = county,
+            state.occurrence = "PA", county.occurrence = 3L, resident.status = 3L,
+            data.year = 2020L, ucod.icd.10 = "X70", age = "1050", sex = "F")
 
-check_script <- function(path) {
+check_script <- function(path, years) {
   message("Checking ", path)
   env <- new.env()
   env$mort_list <- list(`2020` = records, `2022` = mutate(records, data.year = 2022L))
-  env$years <- 2020L
+  env$years <- years
   env$has_year_col <- FALSE
   env$ref_geoids_all <- expected$GEOID
 
-  assignments <- c("abbs", "fips_codes", "state_codes", "suicide_codes",
-                   "summarise_suicides", "suicide_panel_all", "exclude_geoids",
+  assignments <- c("suicide_panel_all", "exclude_geoids",
+                   "firearm3", "decode_age_band", "extract_suicides",
                    "complete_suicide_panel_ref", "additional_years", "additional_panel",
                    "unmatched_county_years")
   for (expr in parse(path, encoding = "UTF-8")) {
+    if (identical(expr, quote(source("R/nvss_residence.R", local = TRUE)))) eval(expr, env)
     if (is.call(expr) && identical(expr[[1L]], quote(`<-`)) &&
         is.symbol(expr[[2L]]) && as.character(expr[[2L]]) %in% assignments) {
       eval(expr, env)
@@ -59,6 +61,10 @@ check_script <- function(path) {
             !anyDuplicated(codes$state_fips), all(grepl("^[0-9]{2}$", codes$state_fips)))
   observed <- filter(env$suicide_panel_all, year == 2020L)
   stopifnot(setequal(observed$GEOID, expected$GEOID))
+  if (grepl("cohorot", path)) {
+    stopifnot(identical(env$extract_suicides(records)$GEOID,
+                        rep(expected$GEOID, expected$total_deaths)))
+  }
 
   # Check both reference joins and reverse state labels. Only 2021, which
   # has no synthetic deaths, should be filled with zeros.
@@ -73,5 +79,22 @@ check_script <- function(path) {
   stopifnot(identical(nrow(env$unmatched_county_years), 0L))
 }
 
-for (path in scripts) check_script(path)
+for (path in scripts) {
+  check_script(path, 2020L)        # Extend the reference with 2021-2022.
+  check_script(path, 2020:2022)    # Do not double count existing rows.
+}
+source("R/nvss_residence.R")
+cases <- tibble(
+  resident.status = c(1, 2, 3, 4), state.residence = c("IL", "IL", "IL", "ZZ"),
+  county.residence = c("031", "089", "203", "000"),
+  state.occurrence = c("IL", "IL", "IN", "IL"), county.occurrence = "031",
+  data.year = 2020L, ucod.icd.10 = c("X70", "X72", "Y870", "X71")
+)
+ids <- c("17031", "17089", "17203")
+stopifnot(identical(resident_suicides(cases)$GEOID, ids),
+          identical(summarise_overdoses(mutate(cases, ucod.icd.10 = "X40"))$GEOID, ids),
+          identical(summarise_alcohol(mutate(cases, ucod.icd.10 = "K70"))$GEOID, ids),
+          nrow(resident_suicides(filter(cases, resident.status == 4))) == 0L)
+bad <- mutate(cases, county.residence = NA_character_)
+stopifnot(nrow(suppressWarnings(resident_suicides(bad))) == 0L)
 message("All state and county FIPS checks passed.")
