@@ -155,19 +155,12 @@ mort_2022 <- read_us_mortality_data("C:/Users/kusha/Desktop/Suide Ideation Data 
 # 1. Define suicide ICD-10 codes
 suicide_codes <- c(sprintf("X%02d", 60:84), "Y87.0")
 
-# 2. Build state lookup: postal abbreviations ??? 2-digit FIPS
-abbs <- c(state.abb, "DC")
-fips_codes <- c(
-  "01","02","04","05","06","08","09","10","12","13","15","19","16",
-  "17","18","20","21","22","23","24","25","26","27","28","29","30",
-  "31","32","33","34","35","36","37","38","39","40","41","42","44",
-  "45","46","47","48","49","50","51","53","54","55","56",
-  "11"       # DC
-)
-state_codes <- tibble(
-  state_abbr = abbs,
-  state_fips = fips_codes
-)
+# Keep each abbreviation paired with its Census code in both join directions.
+state_codes <- tigris::fips_codes %>%
+  dplyr::filter(state %in% c(datasets::state.abb, "DC")) %>%
+  dplyr::distinct(state_abbr = state, state_fips = state_code)
+stopifnot(nrow(state_codes) == 51L, !anyDuplicated(state_codes$state_abbr),
+          !anyDuplicated(state_codes$state_fips), all(grepl("^[0-9]{2}$", state_codes$state_fips)))
 
 # 3. Helper to summarise one year's data, accounting for state abbreviations
 summarise_suicides <- function(mort_df) {
@@ -376,6 +369,15 @@ complete_suicide_panel_ref <- bind_rows(
   additional_panel
 ) %>%
   filter(!GEOID %in% exclude_geoids)
+
+# Check both reference joins after adding 2021-2022. Keep identifiers local.
+unmatched_county_years <- suicide_panel_all %>%
+  filter(!GEOID %in% exclude_geoids) %>%
+  anti_join(complete_suicide_panel_ref, by = c("GEOID", "year")) %>%
+  select(GEOID, year)
+if (nrow(unmatched_county_years) > 0L) {
+  warning("Observed county-years were lost in the reference join. Review unmatched_county_years.")
+}
 
 # --- 3. Verify full 2010-2022 panel ---
 complete_suicide_panel_ref %>%

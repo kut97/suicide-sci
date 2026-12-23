@@ -83,12 +83,13 @@ mort_2021 <- read_us_mortality_data(file.path(mort_root, "MULT2021.AllCnty/MULT2
 mort_2022 <- read_us_mortality_data(file.path(mort_root, "MULT2022_AllCnty/MULT2022US.AllCnty.txt"))
 
 suicide_codes <- c(sprintf("X%02d", 60:84), "Y87.0")
-abbs <- c(state.abb, "DC")
-fips_codes <- c("01","02","04","05","06","08","09","10","12","13","15","19","16",
-                "17","18","20","21","22","23","24","25","26","27","28","29","30",
-                "31","32","33","34","35","36","37","38","39","40","41","42","44",
-                "45","46","47","48","49","50","51","53","54","55","56","11")
-state_codes <- tibble(state_abbr = abbs, state_fips = fips_codes)
+
+# Keep each abbreviation paired with its Census code in both join directions.
+state_codes <- tigris::fips_codes %>%
+  dplyr::filter(state %in% c(datasets::state.abb, "DC")) %>%
+  dplyr::distinct(state_abbr = state, state_fips = state_code)
+stopifnot(nrow(state_codes) == 51L, !anyDuplicated(state_codes$state_abbr),
+          !anyDuplicated(state_codes$state_fips), all(grepl("^[0-9]{2}$", state_codes$state_fips)))
 
 summarise_suicides <- function(mort_df) {
   mort_df %>% filter(ucod.icd.10 %in% suicide_codes) %>%
@@ -146,6 +147,15 @@ additional_panel <- map_dfr(c(2021L,2022L), function(y) {
 })
 complete_suicide_panel_ref <- bind_rows(complete_suicide_panel_ref, additional_panel) %>%
   filter(!GEOID %in% exclude_geoids)
+
+# Check both reference joins after adding 2021-2022. Keep identifiers local.
+unmatched_county_years <- suicide_panel_all %>%
+  filter(!GEOID %in% exclude_geoids) %>%
+  anti_join(complete_suicide_panel_ref, by = c("GEOID", "year")) %>%
+  select(GEOID, year)
+if (nrow(unmatched_county_years) > 0L) {
+  warning("Observed county-years were lost in the reference join. Review unmatched_county_years.")
+}
 
 # =============================================================================
 #  2. SOCIOECONOMIC COVARIATES  (AHRQ SDOH 2010-2020 + ACS 2021-2022)
